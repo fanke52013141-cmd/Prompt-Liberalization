@@ -10,6 +10,27 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 
+def accept_fixture_batch(client, url):
+    """Explicitly select all fixture sources for a new exam; resume bound jobs."""
+    rid=url.rstrip('/').split('/')[-2]
+    run=client.get(f'/workflow-api/v1/runs/{rid}').json()
+    if run.get('acceptance_job'):
+        return client.post(url)
+    materials=client.get(f"/workflow-api/v1/projects/{run['project_id']}/exam-materials").json()['items']
+    return client.post(url,json={'batch_item_ids':[item['id'] for item in materials]})
+
+
+def fixture_batch_ids(db, pid):
+    return [row[0] for row in db.query("SELECT item_id FROM sealed_artifacts WHERE project_id=? AND access_state='sealed' ORDER BY item_id",(pid,))]
+
+
+def accept_service_fixture(service, rid):
+    if service.job(rid):
+        return service.accept(rid)
+    run=service.db.one('SELECT project_id FROM runs WHERE id=?',(rid,))
+    return service.accept(rid,fixture_batch_ids(service.db,run[0]))
+
+
 @pytest.fixture()
 def client(tmp_path):
     from fastapi.testclient import TestClient

@@ -20,6 +20,7 @@ def freeze_evaluator(config):
 def evaluator_binding(db, rubric_id, config):
     from .engine import evaluate_once, evaluation_messages, request_fingerprint
     from prompt_core.evaluation import severity_rules, validate_rubric_result
+    from prompt_core.content_protocol import content_protocol, usable
     frozen = freeze_evaluator(config)
     row = db.one("SELECT schema_json FROM rubrics WHERE id=?", (rubric_id,))
     if row is None:
@@ -35,6 +36,8 @@ def evaluator_binding(db, rubric_id, config):
                     "messages": inspect.getsource(evaluation_messages),
                     "request": inspect.getsource(request_fingerprint),
                     "severity_rules": inspect.getsource(severity_rules),
+                    'content_protocol': inspect.getsource(content_protocol),
+                    'usability': inspect.getsource(usable),
                     "validation": inspect.getsource(validate_rubric_result)})}
     return {"version": 1, "hash": canonical_hash(identity)}
 

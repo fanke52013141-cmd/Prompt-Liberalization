@@ -277,3 +277,25 @@ details > summary:hover { color: var(--brand); }
 .empty { border: 1px dashed var(--line-strong); border-radius: var(--radius); background: #fbfcfe; }
 /* 审查修复：表头短词不断行，避免“版 本”竖排 */
 th { white-space: nowrap; }
+
+/* Keep the six-step forms usable on narrow screens; tables scroll locally. */
+@media (max-width: 700px) {
+  #app { display: block; }
+  #sidebar { position: static; width: 100%; height: auto; padding: 10px; }
+  #nav { flex-direction: row; flex-wrap: wrap; }
+  #nav .group { flex-basis: 100%; margin: 8px 8px 2px; }
+  #nav a { padding: 8px 10px; }
+  .sidebar-foot { display: none; }
+  #main { width: 100%; padding: 16px 12px 36px; }
+  .grid2, .grid3 { grid-template-columns: minmax(0, 1fr); }
+  .card { padding: 14px 12px; max-width: 100%; overflow-x: auto; }
+  .flex { flex-wrap: wrap; }
+  .flex > div { min-width: 0; max-width: 100%; }
+  .intro-row { display: block; }
+  .intro-k { display: block; font-weight: 600; }
+  .kv { grid-template-columns: minmax(0, 1fr); }
+  input, select, textarea { max-width: 100%; font-size: 16px; }
+  h1, p, dd, a, .out-text { overflow-wrap: anywhere; }
+  dd { margin-left: 12px; }
+  .action-bar { flex-wrap: wrap; }
+}

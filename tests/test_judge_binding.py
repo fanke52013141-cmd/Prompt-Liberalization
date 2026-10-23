@@ -1,3 +1,4 @@
+from .conftest import accept_fixture_batch
 import json
 import pytest
 from types import SimpleNamespace
@@ -129,7 +130,7 @@ def test_ordinal_calibration_does_not_admit_severe_detector(client):
     get_db().execute('UPDATE runs SET snapshot_json=?,snapshot_hash=? WHERE id=?',
                      (json.dumps(snapshot), canonical_hash(snapshot), run['id']))
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id': 'baseline'}).status_code == 200
-    response = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 202, response.text
     report = response.json()
     assert report['gates']['评价器准入']['result'] == '通过'

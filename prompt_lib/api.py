@@ -113,6 +113,31 @@ def _routes(app: FastAPI):
     def progress(pid: str):
         return ProjectsService().progress(pid)
 
+    @app.get(API + '/projects/{pid}/execution-settings')
+    def execution_settings_get(pid: str):
+        from .execution_settings import ExecutionSettings
+        return ExecutionSettings().view(pid)
+
+    @app.put(API + '/projects/{pid}/execution-settings')
+    def execution_settings_put(pid: str, body: dict):
+        from .execution_settings import ExecutionSettings
+        return ExecutionSettings().save(pid, body)
+
+    @app.get(API + '/projects/{pid}/reports/{report_id}/learning')
+    def report_learning(pid: str,report_id: str):
+        from .learning import LearningService
+        return LearningService().view(pid,report_id)
+
+    @app.post(API + '/projects/{pid}/reports/{report_id}/learning')
+    def transfer_report_learning(pid: str,report_id: str,body: dict):
+        from .learning import LearningService
+        return LearningService().transfer(pid,report_id,body)
+
+    @app.post(API + '/projects/{pid}/workflow/decision')
+    def workflow_decision(pid: str, body: dict):
+        from .workflow import WorkflowService
+        return WorkflowService().decide(pid, body)
+
     @app.delete(API + "/projects/{pid}")
     def delete_project(pid: str):
         """硬删除项目及全部从属数据（测试阶段能力，不可恢复）。"""
@@ -668,8 +693,26 @@ def _routes(app: FastAPI):
         return HumanAcceptance(get_db()).submit(rid, public_id, side, body)
 
     @app.post(API + "/runs/{rid}/accept", status_code=202)
-    def run_accept(rid: str):
-        return AcceptanceService().accept(rid)
+    def run_accept(rid: str, body: dict | None = None):
+        if body is not None and (set(body) != {'batch_item_ids'} or not isinstance(body['batch_item_ids'],list)):
+            raise BizError('EXAM_BATCH_INVALID', '请提交明确的批次成员列表', status=422)
+        return AcceptanceService().accept(rid, (body or {}).get('batch_item_ids'))
+
+    @app.get(API + '/projects/{pid}/exam-materials')
+    def exam_materials(pid: str):
+        ProjectsService().get(pid)
+        rows=get_db().query("SELECT i.id,i.case_id,i.source_group_id,a.sha256 FROM sealed_artifacts a JOIN dataset_items i ON i.id=a.item_id WHERE a.project_id=? AND a.access_state='sealed' ORDER BY i.source_group_id,i.id",(pid,))
+        return {'items':[dict(row) for row in rows]}
+
+    @app.get(API + '/projects/{pid}/exam-family')
+    def exam_family_get(pid: str):
+        from .exam_families import view
+        return view(get_db(),pid)
+
+    @app.post(API + '/projects/{pid}/exam-family/link')
+    def exam_family_link(pid: str,body: dict):
+        from .exam_families import link
+        return link(get_db(),pid,body)
 
     @app.get(API + "/reports/{rep_id}")
     def report_get(rep_id: str):

@@ -3,6 +3,7 @@
 依据《07_项目审查与详细优化方案_2026-10-04.txt》第23节新增验收清单实现。
 这些测试是新增要求，不计入原有60条通过数。
 """
+from .conftest import accept_fixture_batch
 import json
 import sys
 from pathlib import Path
@@ -24,13 +25,14 @@ def _complete_run_with_kept(client, s):
 
 
 def _accept(client, rid):
-    return client.post(f"/workflow-api/v1/runs/{rid}/accept")
+    return accept_fixture_batch(client, f"/workflow-api/v1/runs/{rid}/accept")
 
 
 def test_tc063_different_candidate_rejected_with_binding_info(client):
     """TC063：考题已绑定候选A后，候选B（含保留基线）不能再获得新独立证明，错误含绑定信息。"""
     s = setup_project_with_data(client)
     run, target = _complete_run_with_kept(client, s)
+    original_batch=[item['id'] for item in client.get(f"/workflow-api/v1/projects/{s['pid']}/exam-materials").json()['items']]
     rep = _accept(client, run["id"])
     assert rep.status_code == 202, rep.text
     # 幂等：同一运行同一候选重复申请 → 返回原报告（TC064）
@@ -44,11 +46,12 @@ def test_tc063_different_candidate_rejected_with_binding_info(client):
     assert run2["state"] == "completed", run2.get("error")
     lk = client.post(f"/workflow-api/v1/runs/{run2['id']}/lock", json={"candidate_id": "baseline"})
     assert lk.status_code == 200
-    rep3 = _accept(client, run2["id"])
+    rep3 = client.post(f"/workflow-api/v1/runs/{run2['id']}/accept",json={'batch_item_ids':original_batch})
     assert rep3.status_code == 409, rep3.text
     body = rep3.json()
-    assert body["code"] == "TEST_ALREADY_CONSUMED"
-    assert body["field_errors"]["bound_report"] == rep.json()["id"]
+    assert body["code"] == "EXAM_BATCH_INVALID"
+    assert body['field_errors']['bound_report']==rep.json()['id']
+    assert client.get(f"/workflow-api/v1/reports/{rep.json()['id']}").json()['id']==rep.json()['id']
 
 
 def test_tc075_layered_decision_fields_present_and_consistent(client):

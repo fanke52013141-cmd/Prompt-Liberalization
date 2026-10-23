@@ -4,6 +4,7 @@
 无论最终决策是 verified_improvement 还是 no_improvement，
 只要流程完整、状态可解释、账本一致，软件验收即通过。
 """
+from .conftest import accept_fixture_batch
 import sys
 import time
 from pathlib import Path
@@ -40,7 +41,7 @@ def test_full_loop_case_to_feedback(client):
         assert best["parent_id"] == s["prompt_id"]  # 候选可追溯父版本（TC041）
 
     # 3) 锁定候选（TC042 前置）
-    r = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    r = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert r.status_code == 409  # 未锁定不允许验收
     target = "baseline" if run["stop_reason"] == "no_improvement" \
         else max(run["candidates"], key=lambda c: c["score"])["candidate_id"]
@@ -50,7 +51,7 @@ def test_full_loop_case_to_feedback(client):
     assert lk2.status_code == 409  # 只能锁一个挑战者
 
     # 4) 独立验收：解封封存集，同输入同模型同参数（TC042）
-    acc = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    acc = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert acc.status_code == 202, acc.text
     rep = acc.json()
     assert rep["decision"] in ("verified_improvement", "no_improvement", "regression",
@@ -59,7 +60,7 @@ def test_full_loop_case_to_feedback(client):
     assert st["group_n"] + st["unknown"] == st["sealed_total"]  # 未知项不删除（TC046）
     # 测试集一次绑定（07方案 R03/TC064）：同运行同候选重复申请 → 幂等返回原报告；
     # 为新候选复用同一考题 → 拒绝（详见 test_review_plan.py::test_tc063）
-    acc2 = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    acc2 = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert acc2.status_code == 202
     assert acc2.json()["id"] == rep["id"]
     assert acc2.json().get("idempotent") is True
@@ -110,7 +111,7 @@ def test_trial_then_verified_adopt_replaces_pointer(client):
     target = "baseline" if run["stop_reason"] == "no_improvement" \
         else max(run["candidates"], key=lambda c: c["score"])["candidate_id"]
     client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={"candidate_id": target})
-    rep = client.post(f"/workflow-api/v1/runs/{run['id']}/accept").json()
+    rep = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()
     if rep["decision"] == "verified_improvement":
         cand_pv = [c for c in run["candidates"] if c["candidate_id"] == target][0]["prompt_version_id"] \
             if target != "baseline" else s["prompt_id"]

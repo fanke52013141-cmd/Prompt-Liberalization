@@ -132,8 +132,11 @@ def judge_score_output(output_text: str, dimensions: list[str]) -> dict:
     return {"scores": scores, "abstain": False}
 
 
-def is_usable(scored: dict) -> bool:
+def is_usable(scored: dict) -> bool | None:
     """人工主指标的离线替代：平均分 >= 2.0 视为可直接使用。"""
+    if scored.get('task_protocol'):
+        from prompt_core.content_protocol import usable
+        return usable(scored, scored['task_protocol'])
     vals = list(scored.get("scores", {}).values())
     if not vals:
         return False

@@ -88,7 +88,8 @@ def test_exam_pauses_without_report_and_resumes_same_bound_cases(client, monkeyp
 
     monkeypatch.setattr(engine, '_get_provider', provider)
     url = f"/workflow-api/v1/runs/{run['id']}/accept"
-    assert client.post(url).status_code == 409
+    from .conftest import accept_fixture_batch
+    assert accept_fixture_batch(client,url).status_code == 409
     db = get_db()
     job = client.get(f"/workflow-api/v1/runs/{run['id']}/acceptance-job").json()['job']
     assert job['state'] == 'paused_interrupted'

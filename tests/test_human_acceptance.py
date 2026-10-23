@@ -1,3 +1,4 @@
+from .conftest import accept_fixture_batch
 import json
 
 import pytest
@@ -19,7 +20,7 @@ def setup_exam(client, n=12, max_candidates=0):
     assert run['state'] == 'completed'
     target = run['candidates'][0]['candidate_id'] if max_candidates else 'baseline'
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id': target}).status_code == 200
-    response = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 202, response.text
     assert response.json()['state'] == 'waiting_human'
     return data, run, client.get(f"/workflow-api/v1/runs/{run['id']}/acceptance-review").json()
@@ -54,7 +55,7 @@ def test_complete_human_exam_is_durable_blind_and_never_calls_model_evaluation(c
     assert submit(client, run, view, pair, 'A').status_code == 200
     assert submit(client, run, view, pair, 'A').json()['idempotent'] is True
     assert submit(client, run, view, pair, 'A', usable=False).status_code == 409
-    assert client.post(f"/workflow-api/v1/runs/{run['id']}/accept").json()['state'] == 'waiting_human'
+    assert accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()['state'] == 'waiting_human'
     path = db.path
     db._conn.close()
     set_db(DB(str(path)))
@@ -66,7 +67,7 @@ def test_complete_human_exam_is_durable_blind_and_never_calls_model_evaluation(c
         for side in ('A', 'B'):
             if not pair['sides'][side]['submitted']:
                 assert submit(client, run, recovered, pair, side).status_code == 200
-    response = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 202, response.text
     report = response.json()
     assert report['gates']['评价器准入']['result'] == '通过'
@@ -84,7 +85,7 @@ def test_complete_human_exam_is_durable_blind_and_never_calls_model_evaluation(c
     assert '不是供应商账单' in usage['cost_basis']
     assert report['decision'] == 'no_improvement'
     assert client.get(f'/workflow-api/v1/outputs/{output_id}').status_code == 200
-    assert client.post(f"/workflow-api/v1/runs/{run['id']}/accept").json()['id'] == report['id']
+    assert accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()['id'] == report['id']
     assert db.one("SELECT COUNT(*) FROM ledger WHERE run_id=? AND phase='acceptance'", (run['id'],))[0] == ledger_count
 
 
@@ -115,7 +116,7 @@ def test_browser_foreground_duration_is_bounded_audited_and_aggregated(client):
                 continue
             assert submit(client, run, view, pair, side,
                           review_elapsed_seconds=20 + index * 2 + (side == 'B')).status_code == 200
-    report = client.post(f"/workflow-api/v1/runs/{run['id']}/accept").json()
+    report = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()
     evidence = HumanAcceptance(get_db()).evidence(run['id'])
     duration = evidence['review_duration']
     assert duration['measurement'] == 'browser_foreground_page_seconds'
@@ -130,7 +131,7 @@ def test_human_unknown_risk_does_not_become_zero_risk(client):
     for pair in view['pairs']:
         for side in ('A', 'B'):
             assert submit(client, run, view, pair, side, severe=None).status_code == 200
-    report = client.post(f"/workflow-api/v1/runs/{run['id']}/accept").json()
+    report = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()
     assert report['gates']['严重错误门槛']['result'] != '通过'
     assert report['stats']['severe_upper_bound_95'] is None
     assert not report['eligibility'].startswith('可正式采用')
@@ -143,7 +144,7 @@ def test_human_rating_audit_tampering_blocks_report(client):
             assert submit(client, run, view, pair, side).status_code == 200
     db = get_db()
     db.execute("UPDATE audit_log SET payload_hash='changed' WHERE action='acceptance.human_rating'")
-    response = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 409, response.text
     assert db.one('SELECT COUNT(*) FROM acceptance_reports WHERE run_id=?', (run['id'],))[0] == 0
 
@@ -165,7 +166,7 @@ def test_human_severe_evidence_with_unicode_is_kept_and_blocks_safety(client):
             quote = pair['sides'][side]['text'][:2]
             assert submit(client, run, view, pair, side, severe=True,
                           evidence=[{'rule_id':'severity_1', 'start':0, 'end':2, 'quote':quote}]).status_code == 200
-    report = client.post(f"/workflow-api/v1/runs/{run['id']}/accept").json()
+    report = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()
     assert report['gates']['严重错误门槛']['result'] == '未通过'
     assert report['stats']['severe_candidate'] == 2
     assert report['decision'] == 'regression'
@@ -183,7 +184,7 @@ def test_positive_human_report_can_publish_only_with_original_review_evidence(cl
             # Synthetic human decisions exercise publication, not real task benefit.
             assert submit(client, run, view, pair, side,
                           usable=entry['outputs'][index]['side'] == 'candidate').status_code == 200
-    response = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 202, response.text
     report = response.json()
     assert report['decision'] == 'verified_improvement', report
@@ -228,7 +229,7 @@ def test_truncated_output_is_unusable_but_can_still_contain_a_proven_severe_erro
             ev = [{'rule_id':'severity_1','start':0,'end':1,'quote':quote}]
             assert submit(client, run, view, pair, side, usable=True, severe=True, evidence=ev).status_code == 422
             assert submit(client, run, view, pair, side, usable=False, severe=True, evidence=ev).status_code == 200
-    report = client.post(f"/workflow-api/v1/runs/{run['id']}/accept").json()
+    report = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()
     assert report['stats']['candidate_usable_rate'] == 0
     assert report['stats']['severe_candidate'] == 2
     assert report['gates']['严重错误门槛']['result'] == '未通过'

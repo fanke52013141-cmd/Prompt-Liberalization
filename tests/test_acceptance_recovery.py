@@ -1,3 +1,5 @@
+from .conftest import accept_service_fixture, fixture_batch_ids
+from .conftest import accept_fixture_batch
 import pytest
 import sqlite3
 import threading
@@ -40,7 +42,7 @@ def test_acceptance_recovers_bound_manifest_and_completed_calls(client, monkeypa
                    "WHEN NEW.state='completed' BEGIN SELECT RAISE(ABORT, 'interrupted before job completion'); END")
         interrupted = True
     with pytest.raises((BizError, OSError, sqlite3.DatabaseError)):
-        runs.AcceptanceService(db).accept(run["id"])
+        accept_service_fixture(runs.AcceptanceService(db), run["id"])
     assert interrupted
     job = dict(db.one("SELECT * FROM acceptance_jobs WHERE run_id=?", (run["id"],)))
     assert job["report_id"] == ""
@@ -55,8 +57,8 @@ def test_acceptance_recovers_bound_manifest_and_completed_calls(client, monkeypa
         db.execute("DROP TRIGGER interrupt_report")
     reopened = DB(db.path)
     try:
-        report = runs.AcceptanceService(reopened).accept(run["id"])
-        repeated = runs.AcceptanceService(reopened).accept(run["id"])
+        report = accept_service_fixture(runs.AcceptanceService(reopened), run["id"])
+        repeated = accept_service_fixture(runs.AcceptanceService(reopened), run["id"])
         assert report["acceptance_id"] == job["id"]
         assert repeated["id"] == report["id"]
         outputs = reopened.query("SELECT id FROM outputs WHERE run_id=? AND item_id IN (SELECT item_id FROM sealed_artifacts)", (run["id"],))
@@ -80,7 +82,7 @@ def test_exam_budget_pause_increase_and_resume_via_api(client):
                             "search_limit": 900000, "acceptance_limit": 500})
     assert run["state"] == "completed"
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={"candidate_id": "baseline"}).status_code == 200
-    response = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "BUDGET_EXHAUSTED"
     job = client.get(f"/workflow-api/v1/runs/{run['id']}/acceptance-job").json()["job"]
@@ -92,7 +94,7 @@ def test_exam_budget_pause_increase_and_resume_via_api(client):
         "search_limit": 900000, "acceptance_limit": 100000}})
     assert updated.status_code == 200, updated.text
     assert updated.json()["snapshot_hash"] == run["snapshot_hash"]
-    report = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    report = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert report.status_code == 202, report.text
     completed = client.get(f"/workflow-api/v1/runs/{run['id']}/acceptance-job").json()["job"]
     assert completed["id"] == job["id"]
@@ -109,7 +111,7 @@ def test_startup_recovers_running_exam_without_reopening_consumed_cases(client):
     db = get_db()
     baseline = PromptService(db).get(run["baseline_prompt_id"])
     job = bind_exam(db, runs.RunService(db).get(run["id"]), baseline, baseline,
-                    ProjectsService(db).get(data["pid"])["contract"])
+                    ProjectsService(db).get(data["pid"])["contract"], fixture_batch_ids(db, (runs.RunService(db).get(run["id"]))["project_id"]))
     db.execute("UPDATE acceptance_jobs SET state='running' WHERE id=?", (job["id"],))
     runs.RunService(db).recover_interrupted()
     recovered = runs.AcceptanceService(db).job(run["id"])
@@ -138,7 +140,7 @@ def test_cancel_during_generation_preserves_output_and_prevents_next_request(cli
 
     def execute_exam():
         try:
-            runs.AcceptanceService(db).accept(run["id"])
+            accept_service_fixture(runs.AcceptanceService(db), run["id"])
         except Exception as exc:
             errors.append(exc)
 
@@ -160,6 +162,6 @@ def test_cancel_during_generation_preserves_output_and_prevents_next_request(cli
     assert db.one("SELECT COUNT(*) n FROM ledger WHERE run_id=? AND phase='acceptance'", (run["id"],))["n"] == 1
     assert db.one("SELECT COUNT(*) n FROM outputs WHERE run_id=? AND item_id IN (SELECT item_id FROM sealed_artifacts)", (run["id"],))["n"] == 1
     assert db.one("SELECT COUNT(*) n FROM acceptance_reports WHERE run_id=?", (run["id"],))["n"] == 0
-    assert client.post(f"/workflow-api/v1/runs/{run['id']}/accept").status_code == 409
+    assert accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").status_code == 409
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/acceptance-job/cancel").json()["job"]["state"] == "cancelled"
     assert db.one("SELECT COUNT(*) n FROM sealed_artifacts WHERE project_id=? AND access_state='sealed'", (data["pid"],))["n"] == 0

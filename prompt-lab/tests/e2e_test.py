@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """端到端流程测试：对运行中的 server.py 全流程走一遍（配合 mock_llm.py）。
 
-前提：mock_llm.py 在 8901 端口、server.py 在 8765 端口（--port 8765 启动），
-且 server 使用独立的空数据目录（直接在 prompt-lab 下运行即可，测试会自建数据）。
+测试自行启动随机本机端口的模型供应商和独立临时数据服务，并清理自己创建的进程。
 
 用法：python tests/e2e_test.py
 """
@@ -14,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 import urllib.request
 import urllib.error
 
@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(HERE)
 
 _server_proc = None
+_mock_proc = None
 _data_dir = None
 
 
@@ -36,10 +37,18 @@ def _port_open(port):
 
 
 def _start_services():
-    global _server_proc, _data_dir
-    if not _port_open(MOCK_PORT):
-        subprocess.Popen([sys.executable, os.path.join(HERE, "mock_llm.py"), str(MOCK_PORT)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    global _server_proc, _mock_proc, _data_dir, TEST_PORT, MOCK_PORT, BASE
+    def free_port():
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+    TEST_PORT, MOCK_PORT = free_port(), free_port()
+    while MOCK_PORT == TEST_PORT:
+        MOCK_PORT = free_port()
+    BASE = "http://127.0.0.1:%d" % TEST_PORT
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    _mock_proc = subprocess.Popen([sys.executable, os.path.join(HERE, "mock_llm.py"), str(MOCK_PORT)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
     for _ in range(60):
         if _port_open(MOCK_PORT):
             break
@@ -49,7 +58,7 @@ def _start_services():
     _server_proc = subprocess.Popen(
         [sys.executable, os.path.join(APP_DIR, "server.py"),
          "--port", str(TEST_PORT), "--no-browser"],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
     for _ in range(60):
         if _port_open(TEST_PORT):
             return
@@ -58,16 +67,22 @@ def _start_services():
 
 
 def _stop_services():
-    global _server_proc, _data_dir
-    if _server_proc:
-        _server_proc.terminate()
+    global _server_proc, _mock_proc, _data_dir
+    for process in (_server_proc, _mock_proc):
+        if process is None:
+            continue
+        process.terminate()
         try:
-            _server_proc.wait(timeout=5)
+            process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            _server_proc.kill()
-        _server_proc = None
+            process.kill()
+            process.wait(timeout=5)
+    _server_proc = _mock_proc = None
     if _data_dir:
-        shutil.rmtree(_data_dir, ignore_errors=True)
+        path = Path(_data_dir).resolve()
+        if path.parent != Path(tempfile.gettempdir()).resolve() or not path.name.startswith("prompt-lab-e2e-"):
+            raise RuntimeError("Refusing to remove an unrecognized test directory")
+        shutil.rmtree(path)
         _data_dir = None
 PASSED = []
 FAILED = []
@@ -126,8 +141,8 @@ def judge_ratings(p):
 
 
 def main():
-    _start_services()
     try:
+        _start_services()
         _run_all()
     finally:
         _stop_services()
@@ -139,15 +154,15 @@ def _run_all():
     check("服务可访问且初始未配置", d["ok"] is True and d["configured"] is False)
 
     # 1. 配置
-    d = call("/api/settings", {"api_base": "http://127.0.0.1:8901/v1", "api_key": "sk-test",
+    d = call("/api/settings", {"api_base": "http://127.0.0.1:%d/v1" % MOCK_PORT, "api_key": "sk-test",
                                "model": "mock-model", "cap_type": "requests", "cap_value": "50"})
     check("保存设置", d["ok"] is True and d["settings"]["api_key"] is True,
           "密钥不应回传本体")
-    d = call("/api/settings/test", {"api_base": "http://127.0.0.1:8901/v1", "api_key": True,
+    d = call("/api/settings/test", {"api_base": "http://127.0.0.1:%d/v1" % MOCK_PORT, "api_key": True,
                                     "model": "mock-model"})
     check("测试连接成功", d.get("ok") is True, str(d))
     # 坏密钥路径
-    d = call("/api/settings/test", {"api_base": "http://127.0.0.1:8901/v1",
+    d = call("/api/settings/test", {"api_base": "http://127.0.0.1:%d/v1" % MOCK_PORT,
                                     "api_key": "wrong", "model": "mock-model"})
     check("坏密钥给出大白话错误", d.get("ok") is False and "密钥" in d.get("message", ""), str(d))
 
@@ -276,7 +291,8 @@ def _run_all():
     check("小样本转正需要强制确认", d.get("need_force") is True, str(d))
     d = call("/api/prompts/%d/adopt" % pid, {"version_id": cand_vid, "run_id": exam_id,
                                              "force": True})
-    check("确认后转正成功", d.get("ok") is True, str(d))
+    check("自行采用保留未验证身份", d.get("ok") is True and d.get("mode") == "manual_unverified"
+          and d.get("verification_status") == "unverified", str(d))
     detail = call("/api/prompts/%d" % pid)
     check("正式指针已指向试用版", detail["prompt"]["official_version_id"] == cand_vid)
 

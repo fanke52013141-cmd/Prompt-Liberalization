@@ -155,7 +155,7 @@ async function viewHome() {
   for (var i = 0; i < data.prompts.length; i++) {
     var p = data.prompts[i];
     var tags = "";
-    if (p.official_v != null) tags += '<span class="badge official">正式 v' + p.official_v + "</span>";
+    if (p.official_v != null) tags += '<span class="badge official">使用中 v' + p.official_v + "（未独立验证）</span>";
     if (p.trial_v != null) tags += '<span class="badge trial">试用 v' + p.trial_v + "（未考试）</span>";
     if (!tags) tags = '<span class="badge gray">还没有正式版或试用版</span>';
     var todo = "";
@@ -600,16 +600,16 @@ async function renderVerdict(runId) {
       '<button class="btn primary big" onclick="saveTrial(' + runId + ')">存为试用版（未考试）</button>' +
       '<a class="btn" href="#/exams">了解「考个试」</a>' +
       '<a class="btn" href="#/prompt/' + run.prompt_id + '">回提示词页</a></div>' +
-      '<div class="hint mt">试用版可以在「用一用」里日常试，页面会一直标着「未考试」；攒够 15—20 份新例子，再来考个试，通过才能转正。</div></div>';
+      '<div class="hint mt">可以先保存试用、收集实际使用反馈。当前轻量比较只供参考；正式验证需要固定标准、独立新材料和关键错误核验，不能只靠凑够例子数量。</div></div>';
   } else {
     html += '<div class="card"><div class="btn-row">';
     if (v.can_adopt) {
       html += '<button class="btn primary big" onclick="adopt(' + runId + "," + run.prompt_id + "," + run.candidate_version_id + ",false)\">转正为新版（正式版）</button>";
     } else {
-      html += '<button class="btn" onclick="adoptForce(' + runId + "," + run.prompt_id + "," + run.candidate_version_id + ')">仍要转正（不推荐）</button>';
+      html += '<button class="btn" onclick="adoptForce(' + runId + "," + run.prompt_id + "," + run.candidate_version_id + ')">自行设为使用版（未验证）</button>';
     }
     html += '<a class="btn" href="#/prompt/' + run.prompt_id + '">保留原版，回到提示词页</a></div>' +
-      '<div class="hint mt">转正只是把「正式版」指针指到这一版，原版仍保留在版本历史里，随时可回滚。</div></div>';
+      '<div class="hint mt">自行使用不代表已通过独立验证。原版和采用记录保留，使用时仍显示未验证状态。</div></div>';
   }
   $app.innerHTML = html;
 }
@@ -636,7 +636,7 @@ window.adopt = async function (runId, promptId, versionId, force) {
   } catch (e) { toast(e.message); }
 };
 window.adoptForce = function (runId, promptId, versionId) {
-  if (window.confirm("这一版没有通过考试。没考过试就转正，等于没验证就上岗。\n确定要这样吗？（随时可回滚）")) {
+  if (window.confirm("这份轻量比较尚不能证明新版更好。是否自行设为当前使用版？\n系统会保留未验证标记和采用记录，原版仍可恢复。")) {
     adopt(runId, promptId, versionId, true);
   }
 };
@@ -650,7 +650,7 @@ async function viewPrompt(pid) {
   for (var i = 0; i < d.versions.length; i++) vById[d.versions[i].id] = d.versions[i];
   var tags = "";
   if (p.official_version_id && vById[p.official_version_id]) {
-    tags += '<span class="badge official">正式 v' + vById[p.official_version_id].version_no + "</span>";
+    tags += '<span class="badge official">使用中 v' + vById[p.official_version_id].version_no + "（未独立验证）</span>";
   }
   if (p.trial_version_id && vById[p.trial_version_id]) {
     tags += '<span class="badge trial">试用 v' + vById[p.trial_version_id].version_no + "（未考试）</span>";
@@ -721,7 +721,7 @@ async function viewPrompt(pid) {
   for (var vi2 = 0; vi2 < d.versions.length; vi2++) {
     var v = d.versions[vi2];
     var ops = '<a href="javascript:void(0)" onclick="viewVersion(' + v.id + "," + pid + ')">查看</a> ' +
-      '<a href="javascript:void(0)" onclick="makeOfficial(' + pid + "," + v.id + ',this)">设为正式</a>' +
+      '<a href="javascript:void(0)" onclick="makeOfficial(' + pid + "," + v.id + ',this)">自行使用（未验证）</a>' +
       (v.id !== p.trial_version_id ? ' <a href="javascript:void(0)" onclick="makeTrial(' + pid + "," + v.id + ')">设为试用</a>' : "");
     if (p.official_version_id && v.id !== p.official_version_id) {
       ops += ' <a href="javascript:void(0)" onclick="makeOfficial(' + pid + "," + v.id + ',this)">回滚到此版</a>';
@@ -730,7 +730,7 @@ async function viewPrompt(pid) {
       (ORIGIN_LABEL[v.origin] || esc(v.origin)) + "</td><td class=\"small muted\">" + esc(v.created_at) +
       "</td><td>" + ops + "</td></tr>";
   }
-  html += "</table><div class=\"hint mt\">「正式版」是日常在用的版本；「试用版」还没考过试。改动不覆盖历史，回滚也不删任何东西。</div></div>";
+  html += "</table><div class=\"hint mt\">正在使用与经过验证是两件事。轻量入口的使用版和试用版均未独立验证；历史版本和采用记录保留。</div></div>";
   $app.innerHTML = html;
 }
 window.viewVersion = async function (vid, pid) {
@@ -767,7 +767,7 @@ window.makeTrial = async function (pid, vid) {
   } catch (e) { toast(e.message); }
 };
 window.makeOfficial = async function (pid, vid, el) {
-  if (!window.confirm("把这一版设为正式版？\n如果它没考过试，等于没验证就上岗（随时可回滚）。")) return;
+  if (!window.confirm("自行把这一版设为使用版？\n这不会让它取得已验证身份，原版本和采用记录会保留。")) return;
   try {
     var r = await api("/api/prompts/" + pid + "/adopt", { body: { version_id: vid, force: true } });
     toast(r.message);
@@ -906,7 +906,7 @@ window.submitFeedback = async function () {
 async function viewExams() {
   var d = await api("/api/exams");
   var html = "<h1>考个试</h1>" +
-    '<p class="sub">试用版要「转正」，先考试：用<b>没考过的新例子</b>，把正式版（或原版）和试用版放一起盲评。建议 20 份以上，至少 15 份；少于 15 份只能当参考。</p>';
+    '<p class="sub">用<b>未用于探索、使用反馈或比较的新来源</b>，匿名比较当前版和试用版。轻量入口尚未完成完整独立验证协议，本轮只供参考；需要验证采用请使用主版本。</p>';
   if (!d.exams.length) {
     html += '<div class="empty"><div class="big">还没有待考试的试用版</div>' +
       '先去 <a href="#/new">新建优化</a> 做一轮探索，把改好的提示词存为试用版。</div>';
@@ -919,7 +919,7 @@ async function viewExams() {
     if (e.last_verdict) lastNote = " · 上次结论：" + e.last_verdict.headline;
     html += '<div class="list-item"><div class="title">' + esc(e.name) +
       '<span class="badge trial">试用 v' + e.trial_v + "（未考试）</span>" +
-      (e.official_v != null ? '<span class="badge official">正式 v' + e.official_v + "</span>" : "") +
+      (e.official_v != null ? '<span class="badge official">使用中 v' + e.official_v + "（未独立验证）</span>" : "") +
       "</div>" +
       '<div class="meta">没考过的新例子：' + e.fresh_cases + " 份 · 考过 " + e.validated + " 次" + esc(lastNote) + "</div>" +
       '<label class="field mt"><span class="small muted">例子不够？快速补充（每条例子之间空一行，考完的例子不能重复用）</span>' +
@@ -934,9 +934,7 @@ async function viewExams() {
 window.startExam = function (pid, trialVid, officialVid, freshCount) {
   return once("sexam", async function () {
   try {
-    if (freshCount < 15) {
-      if (!window.confirm("现在没考过的新例子只有 " + freshCount + " 份（建议 20 份以上，至少 15 份）。\n份太少，考完了也只能说「还看不出来」。仍要现在考吗？")) return;
-    }
+    if (freshCount < 5) { toast("可用的新来源不足 5 份，请先补充材料；这只是比较入口的下限，不代表足以证明改善。"); return; }
     var detail = await api("/api/prompts/" + pid);
     var ids = [];
     var trialIdNum = trialVid;
@@ -947,18 +945,10 @@ window.startExam = function (pid, trialVid, officialVid, freshCount) {
         if (detail.versions[i].id !== trialIdNum) { base = detail.versions[i].id; break; }
       }
     }
-    // 找没考过的新例子
-    var validateIds = {};
-    for (var r = 0; r < detail.runs.length; r++) {
-      if (detail.runs[r].kind === "validate") validateIds[detail.runs[r].id] = true;
-    }
+    // Use server-owned eligibility, including exploration and copied content.
     for (var c = 0; c < detail.cases.length; c++) {
       var cs = detail.cases[c];
-      var used = [];
-      try { used = JSON.parse(cs.used_in || "[]"); } catch (e2) { /* 忽略 */ }
-      var usedInValidate = false;
-      for (var u = 0; u < used.length; u++) { if (validateIds[used[u]]) { usedInValidate = true; break; } }
-      if (!usedInValidate) ids.push(cs.id);
+      if (cs.eligible_for_exam === true) ids.push(cs.id);
     }
     if (ids.length < 5) { toast("没考过的新例子不足 5 份，先补充例子再考。"); return; }
     var resp = await api("/api/runs", { body: { prompt_id: pid, kind: "validate",

@@ -17,6 +17,7 @@ from .stats import (exact_mcnemar, group_outcomes, missing_bounds, paired_bootst
                     zero_event_upper_bound)
 from prompt_core.decision import adoption_decision
 from prompt_core.statistics import summarize_pairs
+from prompt_core.content_protocol import regression_allowed
 
 _engine_threads: dict[str, threading.Thread] = {}
 _acceptance_locks: dict[tuple[str, str], threading.Lock] = {}
@@ -55,6 +56,25 @@ class RunService:
         check_ref(prompt.get("baseline_id"), "prompt_versions", "prompt.baseline_id", "基线提示词版本")
         check_ref(draft.get("manifest_id"), "split_manifests", "manifest_id", "切分清单")
         check_ref(draft.get("rubric_id"), "rubrics", "rubric_id", "评价标准版本")
+        from .task_protocol import binding as protocol_binding
+        normalized.pop('task_protocol_binding', None)
+        if not errors.get('rubric_id'):
+            bound_protocol = protocol_binding(self.db, draft['rubric_id'], pid)
+            if bound_protocol:
+                from .task_protocol import require_current_goal
+                require_current_goal(self.db, pid, draft['rubric_id'])
+                normalized['task_protocol_binding'] = bound_protocol
+                protocol = bound_protocol['protocol']
+                declared_policy = (draft.get('acceptance') or {}).get('policy') or {}
+                locked_policy = {'primary_metric': protocol['primary_metric'],
+                                 'min_observed_improvement': protocol['min_gain'],
+                                 'min_test_groups': protocol['min_test_groups'],
+                                 'max_unknown_ratio': protocol['max_unknown_ratio'],
+                                 'max_regression_fraction': protocol.get('max_regression_fraction',0)}
+                if any(key in declared_policy and declared_policy[key] != value for key, value in locked_policy.items()):
+                    errors['acceptance.policy'] = '验收配置与已发布任务协议冲突；请创建新协议版本，不得临时更改判定口径'
+                if ((draft.get('models') or {}).get('evaluation') or {}).get('metric'):
+                    errors['models.evaluation.metric'] = '内容质量协议不能混用另一种确定性指标'
         judge_id = draft.get("judge_id")
         mode = draft.get("mode", "explore")
         if mode not in ("explore", "batch"):
@@ -257,7 +277,23 @@ class RunService:
             config["model"] = config.get("model") or connection.get("model") or "default"
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            from .task_protocol import verify as verify_protocol
+            from .task_protocol import require_current_goal
+            require_current_goal(self.db, pid, snapshot['rubric_id'])
+            verify_protocol(self.db, snapshot)
             snapshot["data"]["case_bindings"] = freeze_cases(self.db, pid, snapshot["data"])
+            from .dataset_policy import bind_search_use, validate_partition
+            selected_rows = [conn.execute("SELECT * FROM dataset_items WHERE id=? AND project_id=?", (iid, pid)).fetchone()
+                             for iid in snapshot["data"]["case_bindings"]]
+            validate_partition(conn, pid, selected_rows)
+            for purpose in ("dev", "select"):
+                for item_id in snapshot["data"].get(purpose + "_item_ids", []):
+                    bind_search_use(conn, pid, item_id, rid, purpose)
+            snapshot['development_feedback'] = [
+                {key: feedback[key] for key in ('id','item_id','problem','quote','expected','severity','status','tags','remark')}
+                for feedback in FeedbackService(self.db).list(pid)
+                if feedback['item_id'] in snapshot['data']['dev_item_ids']
+                and feedback['status'] not in ('resolved','retired')]
             sh = canonical_hash(snapshot)
             conn.execute(
                 "INSERT INTO runs(id,project_id,idempotency_key,payload_hash,snapshot_json,"
@@ -351,6 +387,8 @@ class RunService:
         ledger = Ledger(self.db)
         project = ProjectsService(self.db).get(run["project_id"])
         try:
+            from .task_protocol import verify as verify_protocol
+            verify_protocol(self.db, snapshot)
             verify_cases(self.db, project["id"], snapshot["data"])
             opt = snapshot.get("optimization", {})
             max_rounds = int(opt.get("max_rounds") or opt.get("max_candidates") or 0)
@@ -364,7 +402,7 @@ class RunService:
             prompt_svc = PromptService(self.db)
             fb_svc = FeedbackService(self.db)
             fb_by_item: dict[str, list[dict]] = {}
-            for f in fb_svc.list(run["project_id"]):
+            for f in snapshot.get('development_feedback', fb_svc.list(run["project_id"])):
                 if f["item_id"] and f["status"] not in ("resolved", "retired"):
                     fb_by_item.setdefault(f["item_id"], []).append(f)
             models = snapshot["models"]
@@ -446,7 +484,8 @@ class RunService:
                 best_detail = jloads(self.db.one(
                     "SELECT best_detail_json FROM runs WHERE id=?", (rid,))["best_detail_json"], {})
                 failures, correct = self._build_evidence(best_detail, fb_by_item,
-                                                       seed=int(snapshot.get("seed", 20260927)) + round_i)
+                                                       seed=int(snapshot.get("seed", 20260927)) + round_i,
+                                                       project_id=project["id"], case_bindings=snapshot["data"]["case_bindings"])
                 reflection_sampling = best_detail.get("reflection_sampling", {})
                 history = [{"round": rr["round_no"], "decision": rr["decision"],
                             "hypothesis": rr["hypothesis"], "result": rr["status"],
@@ -553,6 +592,7 @@ class RunService:
                     {"score": cand_res["score"], "severe": cand_res["severe"],
                      "evaluation_coverage": cand_res["evaluation_coverage"],
                      "length": cand_res["length"], "regressions": regressions,
+                     "task_protocol": cand_res.get("task_protocol"), "n": cand_res["n"], "metric_label": cand_res["metric_label"],
                      "fixed_problems": len(fixed_ids), "open_problems_before": open_before},
                     min_delta)
                 selection_ids = snapshot["data"].get("select_item_ids") or []
@@ -572,7 +612,9 @@ class RunService:
                                                 it.get("usable") is False for it in selection_candidate["items"])
                     selection_gate = (selection_candidate["evaluation_coverage"] >= selection_base["evaluation_coverage"] and
                                       selection_candidate["score"] > selection_base["score"] + min_delta and
-                                      selection_candidate["severe"] <= selection_base["severe"] and selection_regressions == 0)
+                                      selection_candidate["severe"] <= selection_base["severe"] and
+                                      (not selection_candidate.get("task_protocol") or selection_candidate["severe"] == 0) and
+                                      regression_allowed(selection_regressions, selection_candidate["n"], selection_candidate.get("task_protocol")))
                     selection_summary = {"item_ids": selection_ids, "baseline_score": selection_base["score"],
                                          "candidate_score": selection_candidate["score"], "passed": selection_gate,
                                          "baseline_coverage": selection_base["evaluation_coverage"],
@@ -584,6 +626,8 @@ class RunService:
                         decision = {"decision": "discarded", "rationale": "候选未通过冻结选择案例的提升和非退步检查，保留当前版本"}
                 rationale_extra = ""
                 if decision["decision"] == "discarded" and regressions == 0 and \
+                        cand_res['severe'] <= (best_detail.get('severe') or 0) and \
+                        (not cand_res.get('task_protocol') or cand_res['severe'] == 0) and \
                         selection_gate and \
                         cand_res["evaluation_coverage"] >= best_detail.get("evaluation_coverage", 1.0) and \
                         cand_res["usable_rate"] > (best_detail.get("usable_rate") or 0) and \
@@ -808,12 +852,16 @@ class RunService:
             selection_gate = (
                 cand_select["evaluation_coverage"] >= base_select["evaluation_coverage"] and
                 cand_select["score"] > base_select["score"] + min_delta and
-                cand_select["severe"] <= base_select["severe"] and select_regressions == 0)
+                cand_select["severe"] <= base_select["severe"] and
+                (not cand_select.get("task_protocol") or cand_select["severe"] == 0) and
+                regression_allowed(select_regressions, cand_select["n"], cand_select.get("task_protocol")))
             decision = decide_keep(
                 {"score": base_dev["score"], "severe": base_dev["severe"],
                  "evaluation_coverage": base_dev["evaluation_coverage"],
                  "length": len(baseline["body"])},
                 {"score": cand_dev["score"], "severe": cand_dev["severe"],
+                 'metric_label': cand_dev['metric_label'],
+                 'task_protocol': cand_dev.get('task_protocol'), 'n': cand_dev['n'],
                  "evaluation_coverage": cand_dev["evaluation_coverage"],
                  "length": len(cand_pv["body"]), "regressions": regressions}, min_delta)
             rationale = decision["rationale"]
@@ -846,13 +894,15 @@ class RunService:
                               "seed": seed, "sdk_version": "0.1.4"}}
             by_id[candidate_id] = entry
             round_i = max(round_i, idx)
-            self._record_round(rid, idx, status="scored", hypothesis="GEPA候选",
+            proposals = [p for p in search.proposals if p['candidate_id'] == cand_pv['id'] and p['parent_id'] in parent_ids]
+            self._record_round(rid, idx, status="scored", hypothesis=proposals[-1]['hypothesis'] if proposals else "GEPA候选（未记录结构化假设）",
                                prompt_version_id=cand_pv["id"], score=cand_dev["score"],
                                prev_score=base_dev["score"], usable_rate=cand_dev["usable_rate"],
                                severe=cand_dev["severe"], regressions=regressions,
                                decision=decision_name, rationale=rationale,
                                length_chars=cand_dev["length"],
                                detail={"strategy": "gepa", "parents": parent_indices,
+                                       'proposals': proposals,
                                        "selection": selection_summary,
                                        "frontier_cases": frontier_cases, "seed": seed,
                                        "sdk_version": "0.1.4"})
@@ -895,7 +945,8 @@ class RunService:
         r = self.db.one("SELECT schema_json FROM rubrics WHERE id=?", (rubric_id,))
         return json.loads(r["schema_json"]) if r else {}
 
-    def _build_evidence(self, best_detail: dict, fb_by_item: dict, seed: int = 20260927) -> tuple[list[dict], list[dict]]:
+    def _build_evidence(self, best_detail: dict, fb_by_item: dict, seed: int = 20260927,
+                        *, project_id=None, case_bindings=None) -> tuple[list[dict], list[dict]]:
         """组装优化器证据（§8.2）：失败案例带完整输入/输出/专家意见；正确案例要求保持。"""
         items = best_detail.get("items", [])
         scored = [it for it in items if it.get("score") is not None]
@@ -905,9 +956,14 @@ class RunService:
         correct = [it for it in scored if it.get("usable") and not it.get("severe")][:3]
         def pack(it):
             fb_rows = fb_by_item.get(it["item_id"], [])
+            runtime = it.get("runtime_input")
+            if runtime is None and project_id and case_bindings is not None:
+                from .experiment_data import verified_item
+                runtime = verified_item(self.db, project_id, it["item_id"], case_bindings)["runtime_input"]
             return {"case_id": it["case_id"], "item_id": it["item_id"],
-                    "runtime_input": it.get("runtime_input", {}),
+                    "runtime_input": runtime or {},
                     "output_text": it.get("output_text", ""), "dims": it.get("dims", {}),
+                    'diagnosis': it.get('diagnosis'),
                     "generation_status": it.get("gen_status"), "evaluation_unknown": bool(it.get("eval_abstain")),
                     "feedback": [{"problem": f["problem"], "quote": f["quote"],
                                   "expected": f["expected"], "severity": f["severity"],
@@ -1104,12 +1160,15 @@ class AcceptanceService:
     def __init__(self, db: DB | None = None):
         self.db = db or get_db()
 
-    def accept(self, rid: str) -> dict:
+    def accept(self, rid: str, batch_item_ids=None) -> dict:
+        if batch_item_ids is not None and (not isinstance(batch_item_ids,list) or not batch_item_ids or
+                any(not isinstance(i,str) for i in batch_item_ids) or len(set(batch_item_ids)) != len(batch_item_ids)):
+            raise BizError('EXAM_BATCH_INVALID', '请明确选择本批次成员，不能为空或重复', status=422)
         # The service OS lock protects against multiple processes. Serialize
         # concurrent requests in this process before checking/writing reports.
         with _acceptance_locks.setdefault((str(self.db.path), rid), threading.Lock()):
             try:
-                return self._accept(rid)
+                return self._accept(rid, batch_item_ids)
             except Exception as exc:
                 current_job = self.job(rid)
                 if current_job and current_job["state"] == "cancelling":
@@ -1121,11 +1180,13 @@ class AcceptanceService:
                 raise
 
     def job(self, rid: str) -> dict | None:
-        row = self.db.one("SELECT id,state,error,report_id,updated_at,manifest_json FROM acceptance_jobs WHERE run_id=?", (rid,))
+        row = self.db.one("SELECT id,state,error,report_id,updated_at,manifest_json,family_index,alpha_threshold,manifest_hash FROM acceptance_jobs WHERE run_id=?", (rid,))
         if row is None:
             return None
         return {key: row[key] for key in ("id", "state", "error", "report_id", "updated_at")} | {
-            "case_count": len(jloads(row["manifest_json"], []))}
+            "case_count": len(jloads(row["manifest_json"], [])),
+            "family_index": row["family_index"], "alpha_threshold": row["alpha_threshold"],
+            "batch_hash": row["manifest_hash"]}
 
     def cancel(self, rid: str) -> dict:
         with self.db.tx() as conn:
@@ -1147,7 +1208,7 @@ class AcceptanceService:
             self.db.execute("UPDATE acceptance_jobs SET state='cancelled',updated_at=? WHERE id=?", (now_iso(), job_id))
             raise BizError("EXAM_CANCELLED", "考试已停止，已完成结果和考题暴露记录保留", status=409)
 
-    def _accept(self, rid: str) -> dict:
+    def _accept(self, rid: str, batch_item_ids=None) -> dict:
         """Bind once before dispatch; resume the same manifest and logical calls."""
         run = RunService(self.db).get(rid)
         if run["state"] != "completed":
@@ -1158,6 +1219,8 @@ class AcceptanceService:
         snapshot = run["snapshot"]
         if canonical_hash(snapshot) != run["snapshot_hash"]:
             raise BizError("SNAPSHOT_INTEGRITY_INVALID", "实验配置与保存哈希不一致", status=409)
+        from .task_protocol import verify as verify_protocol
+        protocol = verify_protocol(self.db, snapshot)
         # 评价器有效性：stale评价器不能做自动确认结论（BR10/TC024）
         human_mode = snapshot.get("acceptance", {}).get("evaluation_source") == "human"
         judge_id = snapshot.get("judge_id")
@@ -1179,6 +1242,10 @@ class AcceptanceService:
             "SELECT * FROM acceptance_reports WHERE run_id=? AND candidate_ref=?"
             " ORDER BY created_at DESC LIMIT 1", (rid, cand_pv_id))
         if prev is not None:
+            if batch_item_ids is not None:
+                stored=self.db.one('SELECT binding_json FROM acceptance_jobs WHERE run_id=?',(rid,))
+                if not stored or sorted(batch_item_ids) != json.loads(stored[0]).get('batch_item_ids'):
+                    raise BizError('EXAM_BATCH_LOCKED', '报告已绑定原批次，不能改换考试成员', status=409)
             self.db.execute("UPDATE acceptance_jobs SET report_id=?,state='completed',error='',updated_at=? WHERE run_id=? AND candidate_ref=?",
                             (prev["id"], now_iso(), rid, cand_pv_id))
             # 同一运行 + 同一候选 + 同一协议：幂等续跑，返回原报告（TC064）
@@ -1186,23 +1253,12 @@ class AcceptanceService:
             out["idempotent"] = True
             out["idempotent_note"] = "该候选的独立验收已存在，返回原报告（未重复消耗考题，TC064）"
             return out
-        bound = self.db.one(
-            "SELECT * FROM acceptance_reports WHERE project_id=? AND consumed=1"
-            " ORDER BY created_at DESC LIMIT 1", (run["project_id"],))
-        if bound is not None:
-            raise BizError(
-                "TEST_ALREADY_CONSUMED",
-                f"该批考题已绑定验收报告 {bound['id']}（候选 {bound['candidate_ref']}，"
-                f"{bound['created_at']}）。按一次绑定原则，即使只看过汇总分数，"
-                "同一考题也不能为新候选提供新的独立证明；请补充新的独立考题（TC063）。",
-                field_errors={"bound_report": bound["id"],
-                              "bound_candidate": bound["candidate_ref"]}, status=409)
         from .acceptance_jobs import bind_exam
         from .domain import PromptService
         project = ProjectsService(self.db).get(run["project_id"])
         pv_base = PromptService(self.db).get(baseline_pv_id)
         pv_cand = PromptService(self.db).get(cand_pv_id)
-        job = bind_exam(self.db, run, pv_base, pv_cand, project["contract"])
+        job = bind_exam(self.db, run, pv_base, pv_cand, project["contract"], batch_item_ids)
         self._check_cancelled(job["id"])
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1335,16 +1391,28 @@ class AcceptanceService:
         sev_upper = zero_event_upper_bound(n) if severe_cand == 0 else None
         policy = snapshot.get("acceptance", {}).get("policy") or \
             project["contract"].get("acceptance_policy") or {}
+        if protocol:
+            policy = {**policy, 'primary_metric': protocol['primary_metric'],
+                      'min_observed_improvement': protocol['min_gain'],
+                      'min_test_groups': protocol['min_test_groups'],
+                      'max_unknown_ratio': protocol['max_unknown_ratio'],
+                      'max_regression_fraction': protocol.get('max_regression_fraction',0),
+                      'task_protocol_binding': snapshot['task_protocol_binding']}
+        max_unknown_ratio = policy.get('max_unknown_ratio', .2)
         min_impr = float(policy.get("min_observed_improvement", 0.05))
+        ordinary_regressions = sum(p['base_usable'] is not False and p['cand_usable'] is not True for p in pairs)
+        ordinary_gate = not protocol or regression_allowed(ordinary_regressions, len(pairs), protocol)
 
         if n == 0 or boot.get("degenerate") and abs(diff) < 1e-12 and n < 2:
             decision = "inconclusive"
-        elif unknown > 0 and unknown / max(1, len(pairs)) > 0.2:
+        elif unknown > 0 and unknown / max(1, len(pairs)) > max_unknown_ratio:
             decision = "inconclusive"  # 缺失过多：证据不足，不静默删除（TC046/TC047）
         elif severe_cand > 0:
             decision = "regression"    # 均分提高也不能覆盖严重错误（TC046）
+        elif not ordinary_gate:
+            decision = 'regression'
         elif (measurement["worst_case"]["gain"] >= min_impr and
-              measurement["worst_case"]["p"] < 0.05 and all(p["cand_severe"] is False for p in pairs)):
+              measurement["worst_case"]["p"] < job["alpha_threshold"] and all(p["cand_severe"] is False for p in pairs)):
             decision = "verified_improvement"
         elif boot["ci_high"] < 0:
             decision = "regression"
@@ -1366,8 +1434,10 @@ class AcceptanceService:
         sev_upper = zero_event_upper_bound(len(pairs)) if severe_cand == 0 and risk_known else None
         gate_severe = severe_admitted and severe_cand == 0 and all(p["cand_severe"] is False for p in pairs)
         gate_sample = n >= min_groups
-        gate_evidence = n > 0 and unknown_ratio <= 0.2 and judge_admitted
+        gate_evidence = n > 0 and unknown_ratio <= max_unknown_ratio and judge_admitted
         gates = {
+            '普通质量回退门槛': {'result': '通过' if ordinary_gate else '未通过',
+                         'detail': f"保守回退数 {ordinary_regressions}/{len(pairs)}；事前容忍比例 {protocol.get('max_regression_fraction',0):.1%}，未知按可能回退计" if protocol else '历史协议，未新增回退容忍规则'},
             "评价器准入": {"result": "通过" if judge_admitted else "需人工复核",
                       "detail": "冻结标准下全部输出逐侧由具名人工提交并锁定。" if human_mode else "评分校准须匹配标准内容、模型、参数、连接及评价程序；旧校准不能跨配置复用。"},
             "严重错误门槛": {"result": "需人工复核" if not severe_admitted or not risk_known else "通过" if gate_severe else "未通过",
@@ -1411,7 +1481,8 @@ class AcceptanceService:
         elif decision == "verified_improvement":
             if gate_sample:
                 eligibility = "可正式采用（仍需负责人确认）"
-                reason_codes = ["主指标改善且配对区间下界>0", "严重错误门槛通过", "样本充足"]
+                reason_codes = [f"主指标达到最小提升，配对检验通过第{job['family_index']}轮阈值{job['alpha_threshold']:.6g}",
+                                "严重错误门槛通过", "样本充足"]
             else:
                 eligibility = "暂缓正式采用（补充考题后重新验证）"
                 reason_codes = [f"样本不足：考题仅 {n} 组（建议≥{min_groups}）",
@@ -1488,6 +1559,9 @@ class AcceptanceService:
                                    "human_context_hash": human_review.context_hash(job) if human_mode else None,
                                    "severe_admitted": severe_admitted,
                                    "binding": jloads(jr["metrics_json"], {}).get("evaluator_binding") if judge_id and jr else None},
+            "test_sequence": {**jloads(job['binding_json'],{}).get('test_sequence',{}), "family_index": job["family_index"], "alpha_threshold": job["alpha_threshold"],
+                              "family_alpha": 0.05, "method": "geometric_alpha_spending_per_project",
+                              "manifest_hash": job["manifest_hash"]},
             "policy": policy, "primary_metric": policy.get("primary_metric") or
             project["contract"].get("primary_metric"),
             "problem_stats": {

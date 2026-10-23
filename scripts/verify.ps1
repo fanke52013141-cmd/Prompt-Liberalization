@@ -1,9 +1,14 @@
 param(
     [ValidateSet('All', 'Main', 'Lite')][string]$Scope = 'All',
-    [switch]$Offline
+    [switch]$Offline,
+    [string]$Python = ''
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+if (-not $Python) {
+    $localPython = Join-Path $projectRoot 'venv\Scripts\python.exe'
+    $Python = if (Test-Path -LiteralPath $localPython) { $localPython } else { 'python' }
+}
 $resultRoot = Join-Path $projectRoot '.verification-results'
 New-Item -ItemType Directory -Path $resultRoot -Force | Out-Null
 $logPath = Join-Path $resultRoot ('offline-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
@@ -15,6 +20,7 @@ try {
         $commands += ,@('-m', 'pytest', 'tests/', '-q')
     }
     if ($Scope -in @('All', 'Lite')) {
+        $commands += ,@('-c', "import unittest; s=unittest.defaultTestLoader.discover('prompt-lab/tests', pattern='test_*.py'); n=s.countTestCases(); print('Lite collected:', n); assert n > 0, 'No lightweight tests collected'")
         $commands += ,@('-m', 'unittest', 'discover', '-s', 'prompt-lab/tests', '-p', 'test_*.py')
         $commands += ,@('prompt-lab/tests/e2e_test.py')
     }
@@ -24,7 +30,7 @@ try {
         $previousErrorPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            & python @arguments 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $logPath -Append
+            & $Python @arguments 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $logPath -Append
             $commandExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previousErrorPreference

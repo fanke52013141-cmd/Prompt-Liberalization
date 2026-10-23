@@ -1,3 +1,4 @@
+from .conftest import accept_fixture_batch
 import json
 
 import pytest
@@ -156,7 +157,7 @@ def test_severity_gold_arbitration_appends_a_new_leaf_and_supersedes_old_evidenc
 def test_consumed_exam_gold_uses_original_frozen_task_instead_of_scrubbed_table(client):
     data, run, _ = setup_gold(client)
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id':'baseline'}).status_code == 200
-    response = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 202
     row = get_db().one("SELECT o.id,i.runtime_input_json FROM outputs o JOIN dataset_items i ON i.id=o.item_id WHERE o.run_id=? AND i.split='sealed_test'", (run['id'],))
     assert row['runtime_input_json'] == '{}'

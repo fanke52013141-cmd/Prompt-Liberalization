@@ -71,15 +71,22 @@ class ProjectsService:
                 " VALUES(?,?,?,?,?,'active',?)",
                 (pid, name.strip(), description or "", effective_type,
                  json.dumps(contract, ensure_ascii=False), now_iso()))
+            from .exam_families import family_for
+            family_for(conn,pid)
         return self.get(pid)
 
     def update_goal(self, pid: str, goal: str) -> dict:
-        """优化目标是自由描述（§5.2），由系统辅助整理；随时可改，不影响已快照的历史运行。"""
-        p = self.get(pid)
-        contract = dict(p["contract"])
-        contract["goal"] = (goal or "").strip()
-        self.db.execute("UPDATE projects SET contract_json=? WHERE id=?",
-                        (json.dumps(contract, ensure_ascii=False), pid))
+        """A changed goal needs a new protocol confirmation; history stays frozen."""
+        with self.db.tx() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            p = self.ensure_active(pid)
+            contract = dict(p['contract'])
+            value = (goal or '').strip()
+            if value != contract.get('goal', ''):
+                contract['goal_revision'] = contract.get('goal_revision', 0) + 1
+                contract['goal'] = value
+                conn.execute('UPDATE projects SET contract_json=? WHERE id=?',
+                             (json.dumps(contract, ensure_ascii=False), pid))
         return self.get(pid)
 
     def get(self, pid: str) -> dict:
@@ -132,7 +139,7 @@ class ProjectsService:
             for t in ("dataset_items", "sealed_artifacts", "import_batches", "split_manifests",
                       "dataset_versions", "rubrics", "outputs", "annotations", "blind_pairs",
                       "judges", "prompt_versions", "runs", "acceptance_reports", "releases",
-                      "feedback", "tags", "expert_feedback", "rating_rules", "case_reviews"):
+                      "feedback", "tags", "expert_feedback", "rating_rules", "case_reviews", "dataset_exposures", "workflow_decisions", "learning_transfers"):
                 conn.execute(f"DELETE FROM {t} WHERE project_id=?", (pid,))
             for bid in batch_ids:
                 conn.execute("DELETE FROM settings WHERE key=?", (f"src:{bid}",))
@@ -291,55 +298,8 @@ class ProjectsService:
         return {"state": state, "checks": checks, "actions": actions}
 
     def progress(self, pid: str) -> dict:
-        """五步流程进度（优化1.0 §4.2）：每步为何要做、当前状态与下一步主行动。"""
-        p = self.get(pid)
-        dev_n = self.db.one(
-            "SELECT COUNT(*) AS c FROM dataset_items WHERE project_id=? AND split IN ('dev','select')",
-            (pid,))["c"]
-        prompt_n = self.db.one("SELECT COUNT(*) AS c FROM prompt_versions WHERE project_id=?", (pid,))
-        rub_pub = self.db.one(
-            "SELECT COUNT(*) AS c FROM rubrics WHERE project_id=? AND status='published'", (pid,))
-        runs = self.db.query("SELECT * FROM runs WHERE project_id=?", (pid,))
-        baseline_done = any(r["baseline_detail_json"] and r["baseline_detail_json"] != "{}"
-                            for r in runs)
-        kept_any = any("kept" in (r["candidates_json"] or "") for r in runs)
-        reports_n = self.db.one(
-            "SELECT COUNT(*) AS c FROM acceptance_reports WHERE project_id=?", (pid,))["c"]
-        steps = [
-            {"key": "prepare", "name": "准备材料",
-             "why": "把你的提示词和真实案例交给系统，它才知道要优化什么、实际会遇到哪些情况。",
-             "then": "系统检查材料并标出每个字段的用途；案例就绪后进入下一步。",
-             "done": prompt_n["c"] >= 1 and dev_n >= 1,
-             "explain": f"提示词版本 {prompt_n['c']} 个，可用案例 {dev_n} 条",
-             "action": "去准备提示词和案例" if prompt_n["c"] < 1 or dev_n < 1 else "查看已准备的材料"},
-            {"key": "confirm_eval", "name": "确认怎么评",
-             "why": "先说好“怎样算改好了”，系统才能自动判断改得有没有效——标准由你确认，系统不会私自更改。",
-             "then": "生成一份运行摘要；确认后就能开始原始测评。",
-             "done": rub_pub["c"] >= 1,
-             "explain": "评价标准已发布" if rub_pub["c"] >= 1 else "还没有约定评价标准",
-             "action": "去确认评价方式" if rub_pub["c"] < 1 else "查看评价方式"},
-            {"key": "baseline", "name": "原始测评",
-             "why": "先测一遍现在的提示词，看清它差在哪——这是后面所有比较的起点。",
-             "then": "得到一份带证据的问题清单；确认这些问题确实是你想解决的。",
-             "done": baseline_done,
-             "explain": "已完成原始测评" if baseline_done else "还没有测过现状",
-             "action": "去测现状" if not baseline_done else "查看问题清单"},
-            {"key": "optimize", "name": "自动优化",
-             "why": "系统反复“改一点→测一遍”，只保留真的变好的版本；原来会的不能变差。",
-             "then": "每轮都有“为什么改、改了什么、效果如何”的记录；结束后锁定待验证的版本。",
-             "done": kept_any,
-             "explain": "已有保留的优化候选" if kept_any else "还没有产生保留的改写",
-             "action": "开始自动优化" if not kept_any else "查看优化过程"},
-            {"key": "verify", "name": "验证与使用",
-             "why": "用没参与过修改的新案例做最终检验，防止只是“背会了练习题”。",
-             "then": "得到明确结论（有效/未见提升/退步/证据不足）和报告；通过后拿走新提示词。",
-             "done": reports_n >= 1,
-             "explain": f"独立验证报告 {reports_n} 份" if reports_n else "还没有做过独立验证",
-             "action": "去做最终检验" if not reports_n else "查看结果报告"},
-        ]
-        current = next((s for s in steps if not s["done"]), steps[-1])
-        return {"project": p, "steps": steps, "current": current["key"],
-                "next_action": current["action"]}
+        from .workflow import WorkflowService
+        return WorkflowService(self.db).view(pid)
 
 
 # ---------------------------------------------------------------- 数据 P03
@@ -573,7 +533,12 @@ class DataService:
         """case_id -> source_group_id 批量设置。"""
         self._project(pid)
         with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             for case_id, group in assignments.items():
+                sealed = conn.execute("SELECT i.source_group_id FROM dataset_items i JOIN sealed_artifacts a ON a.item_id=i.id "
+                                      "WHERE i.project_id=? AND i.case_id=?", (pid, case_id)).fetchone()
+                if sealed and sealed["source_group_id"] != str(group):
+                    raise BizError("SEALED_ARTIFACT_LOCKED", "封存来源已固定，不能通过重新分组改变其独立性。", status=409)
                 conn.execute("UPDATE dataset_items SET source_group_id=? WHERE project_id=? AND case_id=?",
                              (str(group), pid, case_id))
         return {"updated": len(assignments)}
@@ -582,7 +547,18 @@ class DataService:
         if split not in SPLITS + ("unassigned",):
             raise BizError("SPLIT_UNKNOWN", f"未知集合：{split}")
         with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             for cid in case_ids:
+                row = conn.execute("SELECT * FROM dataset_items WHERE project_id=? AND (case_id=? OR id=?)",
+                                   (pid, cid, cid)).fetchone()
+                if row is None:
+                    raise BizError("NOT_FOUND", "有案例不存在，请刷新后重新选择", status=404)
+                artifact = conn.execute("SELECT 1 FROM sealed_artifacts WHERE item_id=?", (row["id"],)).fetchone()
+                if artifact and split != "sealed_test":
+                    raise BizError("SEALED_ARTIFACT_LOCKED", "已封存的材料用途不可改写；请为新一轮补充独立材料。", status=409)
+                if split in ("select", "sealed_test") and not artifact:
+                    from .dataset_policy import require_independent
+                    require_independent(conn, pid, [row], split)
                 conn.execute(
                     "UPDATE dataset_items SET split=? WHERE project_id=? AND (case_id=? OR id=?)",
                     (split, pid, cid, cid))
@@ -592,46 +568,53 @@ class DataService:
     def freeze_manifest(self, pid: str, seed: int = 20260927,
                         weights: dict | None = None) -> dict:
         self._project(pid)
-        rows = self.db.query(
-            "SELECT * FROM dataset_items WHERE project_id=? AND split IN ('dev','select','sealed_test')",
-            (pid,))
-        if not rows:
-            raise BizError("NO_DATA", "没有可冻结的案例：请先导入并分配 dev/select/sealed_test")
-        group_map: dict[str, set] = {}
-        for r in rows:
-            group_map.setdefault(r["source_group_id"], set()).add(r["split"])
-        leaked = {g: sorted(s) for g, s in group_map.items() if len(s) > 1}
-        if leaked:
-            raise BizError("DATA_SPLIT_LEAKAGE",
-                           "存在同源分组跨集合：同一 source_group 必须落在同一集合（TC008）",
-                           field_errors={"leaked_groups": leaked}, status=422)
-        group_list = {r["case_id"]: r["source_group_id"] for r in rows}
-        gm_hash = canonical_hash(group_list)
-        vid = self._snapshot_version(pid, rows, note="冻结切分")
-        mid = new_id("man")
         with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT * FROM dataset_items WHERE project_id=? AND split IN ('dev','select','sealed_test') ORDER BY id",
+                (pid,)).fetchall()
+            if not rows:
+                raise BizError("NO_DATA", "没有可冻结的案例：请先导入并分配用途")
+            from .dataset_policy import material, validate_partition
+            validate_partition(conn, pid, rows)
+            snapshot = {"item_ids": [r["id"] for r in rows], "bindings": [
+                {key: r[key] for key in ("id", "split", "source_group_id", "content_hash")} for r in rows]}
+            version_hash = canonical_hash(snapshot)
+            weight_json = json.dumps(weights or {}, ensure_ascii=False, sort_keys=True)
+            old = conn.execute("SELECT m.*,v.hash FROM split_manifests m JOIN dataset_versions v ON v.id=m.dataset_version_id "
+                               "WHERE m.project_id=? AND m.seed=? AND v.hash=? ORDER BY m.created_at DESC",
+                               (pid, seed, version_hash)).fetchall()
+            for existing in old:
+                if jloads(existing["weights_json"], {}) == (weights or {}):
+                    return {"manifest_id": existing["id"], "dataset_version_id": existing["dataset_version_id"],
+                            "groups": len({r["source_group_id"] for r in rows}),
+                            "sealed_test_items": sum(r["split"] == "sealed_test" for r in rows), "idempotent": True}
+            vid, mid = new_id("dsv"), new_id("man")
+            version = self._next_version(pid, "dataset_versions")
+            conn.execute("INSERT INTO dataset_versions(id,project_id,version_no,note,snapshot_json,hash,created_at) "
+                         "VALUES(?,?,?,?,?,?,?)", (vid, pid, version, "冻结切分", json.dumps(snapshot), version_hash, now_iso()))
+            group_list = {r["case_id"]: r["source_group_id"] for r in rows}
+            gm_hash = canonical_hash(group_list)
             conn.execute(
                 "INSERT INTO split_manifests(id,project_id,dataset_version_id,group_map_hash,seed,"
                 "weights_json,state,created_at) VALUES(?,?,?,?,?,?, 'frozen', ?)",
-                (mid, pid, vid, gm_hash, seed, json.dumps(weights or {}, ensure_ascii=False), now_iso()))
+                (mid, pid, vid, gm_hash, seed, weight_json, now_iso()))
             for r in rows:
                 if r["split"] == "sealed_test":
+                    payload = material(conn, r)
                     conn.execute(
-                        "INSERT OR REPLACE INTO sealed_artifacts(item_id,project_id,sealed_json,sha256,"
+                        "INSERT OR IGNORE INTO sealed_artifacts(item_id,project_id,sealed_json,sha256,"
                         "access_state,created_at) VALUES(?,?,?,?, 'sealed', ?)",
                         (r["id"], pid,
-                         json.dumps({"runtime_input": jloads(r["runtime_input_json"], {}),
-                                     "source_group_id": r["source_group_id"],
-                                     "evaluation_only": jloads(r["evaluation_only_json"], {})},
-                                    ensure_ascii=False),
+                         json.dumps(payload, ensure_ascii=False),
                          r["content_hash"], now_iso()))
                     # 原文从通用表中移除：普通选择器无法读取（TC010）
                     conn.execute("UPDATE dataset_items SET runtime_input_json='{}',"
                                  " evaluation_only_json='{}' WHERE id=?", (r["id"],))
-        self.db.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at)"
-                        " VALUES(?,?,?,?,?,?)",
-                        (new_id("aud"), "system", "manifest.freeze", mid, gm_hash, now_iso()))
-        return {"manifest_id": mid, "dataset_version_id": vid, "groups": len(group_map),
+                conn.execute("UPDATE dataset_items SET version_id=? WHERE id=?", (vid, r["id"]))
+            conn.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at) VALUES(?,?,?,?,?,?)",
+                         (new_id("aud"), "system", "manifest.freeze", mid, gm_hash, now_iso()))
+        return {"manifest_id": mid, "dataset_version_id": vid, "groups": len(set(group_list.values())),
                 "sealed_test_items": sum(1 for r in rows if r["split"] == "sealed_test")}
 
     def _snapshot_version(self, pid: str, rows, note: str) -> str:
@@ -749,8 +732,36 @@ class RubricService:
         return self.get(rid)
 
     def publish(self, rid: str) -> dict:
+        with self.db.tx() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            return self._publish(rid, conn)
+
+    def _publish(self, rid: str, conn) -> dict:
         cur = self.get(rid)
+        if cur['status'] == 'published':
+            return cur
+        if cur['status'] != 'draft':
+            raise BizError('RUBRIC_IMMUTABLE', '只能发布草稿；历史标准保持原口径', status=409)
         schema = cur["schema"]
+        from prompt_core.content_protocol import content_protocol
+        try:
+            protocol = content_protocol(schema)
+        except ValueError as exc:
+            raise BizError('TASK_PROTOCOL_INVALID', str(exc), status=422) from exc
+        if protocol is not None:
+            contract = ProjectsService(self.db).get(cur['project_id'])['contract']
+            revision = contract.get('goal_revision', 0)
+            prior_binding = schema.get('goal_binding')
+            if prior_binding is not None and not isinstance(prior_binding, dict):
+                raise BizError('TASK_PROTOCOL_INVALID', '目标绑定格式无效，请重新加载评价协议', status=422)
+            confirmed_revision = schema.get('goal_confirmation_revision', (prior_binding or {}).get('revision', 0))
+            if type(confirmed_revision) is not int or confirmed_revision != revision:
+                raise BizError('GOAL_PROTOCOL_CONFIRMATION_REQUIRED',
+                               '目标在编辑期间发生变化，请重新加载第二步并确认当前目标后发布新协议。', status=409)
+            schema = {**schema, 'task_protocol': protocol, 'goal_binding': {
+                'revision': revision,
+                'goal_hash': canonical_hash(contract.get('goal', ''))}}
+            schema.pop('goal_confirmation_revision', None)
         # 缺锚点/权重非法 -> 定位到具体维度（TC012）
         field_errors = {}
         for i, dim in enumerate(schema.get("dimensions", [])):
@@ -767,13 +778,15 @@ class RubricService:
         if field_errors:
             raise BizError("RUBRIC_INVALID", "评价标准存在缺锚点或非法权重，无法发布（TC012）",
                            field_errors=field_errors)
-        self.db.execute("UPDATE rubrics SET status='published' WHERE id=?", (rid,))
+        h = canonical_hash(schema)
+        conn.execute("UPDATE rubrics SET status='published',schema_json=?,hash=? WHERE id=?",
+                     (json.dumps(schema, ensure_ascii=False), h, rid))
         # 标准变化 -> 旧评价器 stale（TC024）；历史报告保留不覆盖
-        self.db.execute("UPDATE judges SET status='stale' WHERE project_id=? AND status IN"
+        conn.execute("UPDATE judges SET status='stale' WHERE project_id=? AND status IN"
                         " ('draft','calibrating','audited')", (cur["project_id"],))
-        self.db.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at)"
+        conn.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at)"
                         " VALUES(?,?,?,?,?,?)",
-                        (new_id("aud"), "system", "rubric.publish", rid, cur["hash"], now_iso()))
+                        (new_id("aud"), "system", "rubric.publish", rid, h, now_iso()))
         return self.get(rid)
 
 

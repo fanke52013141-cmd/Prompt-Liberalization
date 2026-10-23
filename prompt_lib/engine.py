@@ -16,6 +16,7 @@ from .ledger import BudgetState, Ledger
 from .providers import CallResult, ProviderError, get_provider
 from prompt_core.rendering import compile_messages
 from prompt_core.evaluation import severity_rules, validate_rubric_result
+from prompt_core.content_protocol import content_protocol, diagnosis
 
 _MAX_ATTEMPTS = 2
 
@@ -135,6 +136,10 @@ def generate_once(db: DB, project: dict, prompt_version: dict, item: dict,
     params = dict(prompt_version.get("params") or {})
     params.update(model_config.get("params") or {})
     logical_id = logical_id or new_id("lrq")
+    if phase == "search" and item.get("split") in ("dev", "select", "unassigned"):
+        from .dataset_policy import bind_search_use
+        with db.tx() as conn:
+            bind_search_use(conn, project["id"], item["id"], run_id, "trial" if run_id.startswith("trial_") else item["split"])
     request_hash = canonical_hash({"messages": messages, "params": params, "logical_id": logical_id,
                                    "model_config": {k: model_config.get(k) for k in
                                                     ("connection_id", "model", "connection_snapshot")}})
@@ -224,8 +229,23 @@ def evaluate_once(output_text: str, rubric_id: str, model_config: dict, run_id: 
     if rubric is None:
         raise BizError("NOT_FOUND", "评价标准不存在", status=404)
     schema = json.loads(rubric["schema_json"])
+    try:
+        protocol = content_protocol(schema)
+    except ValueError as exc:
+        raise BizError('TASK_PROTOCOL_INVALID', str(exc), status=422) from exc
+    def annotate(out):
+        if protocol:
+            out['task_protocol'] = protocol
+        out['diagnosis'] = diagnosis(out, output_text, schema)
+        return out
     dims = [d["name"] for d in schema.get("dimensions", [])]
     metric = model_config.get("metric")
+    if protocol and metric:
+        raise BizError('TASK_PROTOCOL_INVALID', '内容质量协议不能同时启用另一种确定性指标', status=422)
+    if protocol and not output_text.strip():
+        out = {'abstain': False, 'scores': {dim: 0 for dim in dims}, 'severe': None,
+               'error': 'empty_text', 'task_protocol': protocol}
+        return annotate(out)
     if metric:
         from prompt_core.metrics import evaluate_metric
         if len(dims) != 1:
@@ -255,15 +275,15 @@ def evaluate_once(output_text: str, rubric_id: str, model_config: dict, run_id: 
     except ProviderError as e:
         if pause_on_unconfirmed and e.code in ("NETWORK", "TIMEOUT"):
             raise BizError("CALL_RESULT_UNCONFIRMED", "评价请求结果未知，请核对供应商记录后继续", status=409) from e
-        return {"abstain": True, "error": e.code}
+        return annotate({"abstain": True, "error": e.code})
     try:
         data = json.loads(result.text)
         out = validate_rubric_result(data, dims, output_text=output_text, rules=rules)
         if result.finish != "stop":
             out = {"abstain": True, "error": "truncated"}
-        return out
+        return annotate(out)
     except Exception:
-        return {"abstain": True, "error": "bad_json"}  # 评价坏JSON：unknown，不删分母（TC030）
+        return annotate({"abstain": True, "error": "bad_json"})  # unknown，不删分母
 
 
 # ---------------------------------------------------------------- 优化器（优化1.0 §8）
@@ -285,7 +305,7 @@ def build_optimizer_messages(current_pv: dict, project: dict, rubric: dict,
     dims = rubric.get("dimensions") or []
     dim_lines = "\n".join(f"- {d.get('name')}（完整锚点：{json.dumps(d.get('anchors', {}), ensure_ascii=False)}）"
                           for d in dims) or "（未提供维度锚点）"
-    sev = rubric.get("severity_examples") or []
+    sev = severity_rules(rubric)
 
     def fmt_input(ri: dict) -> str:
         return "\n".join(f"  {k}：{v}" for k, v in (ri or {}).items() if k in runtime_names) or "  （无）"
@@ -309,6 +329,7 @@ def build_optimizer_messages(current_pv: dict, project: dict, rubric: dict,
             "执行失败或评价未知不证明提示词有错；先区分运行故障、信息不足、评价误差和提示词规则。\n"
             f"输入：\n{fmt_input(f.get('runtime_input'))}\n"
             f"当前输出：\n{f.get('output_text', '')}\n"
+            + ('已记录观察（不是根因结论）：' + json.dumps(f['diagnosis'], ensure_ascii=False) + '\n' if f.get('diagnosis') else '')
             + ("专家意见：\n" + "\n".join(fb_lines) if fb_lines else "专家意见：（该案例无登记的专家意见）"))
     correct_blocks = [
         f"【正确案例 {c.get('case_id')}】维度得分：{json.dumps(c.get('dims') or {}, ensure_ascii=False)}\n"
@@ -316,7 +337,8 @@ def build_optimizer_messages(current_pv: dict, project: dict, rubric: dict,
         for c in evidence.get("correct", [])]
     hist_lines = [f"- 第{h.get('round')}轮（{h.get('decision')}）：假设={h.get('hypothesis')}；"
                   f"结果={h.get('result')}；依据={h.get('rationale')}" for h in history]
-    goal = contract.get("goal") or "（用户未填写优化目标）"
+    protocol = content_protocol(rubric)
+    goal = protocol['goal'] if protocol else contract.get("goal") or "（用户未填写优化目标）"
     sys_content = (
         "你是提示词优化器。根据给定的失败证据修改提示词正文，并给出可验证的修改假设。\n"
         "硬性约束：\n"
@@ -332,8 +354,10 @@ def build_optimizer_messages(current_pv: dict, project: dict, rubric: dict,
         "不应被强行解释为提示词缺陷。")
     user_content = (
         f"任务：{contract.get('label', '')}\n优化目标：{goal}\n"
-        f"评价标准维度（完整评分锚点）：\n{dim_lines}\n"
-        + (f"严重问题示例：{'、'.join(sev)}\n" if sev else "")
+        + ("已冻结任务评价协议：" + json.dumps(protocol, ensure_ascii=False) + "\n" if protocol else "")
+        + f"评价标准维度（完整评分锚点）：\n{dim_lines}\n"
+        + ("严重问题规则：" + json.dumps(sev, ensure_ascii=False) + "\n" if sev else "")
+        + ("冻结规则（必须保持）：" + json.dumps(frozen, ensure_ascii=False) + "\n" if frozen else "")
         + "\n<current_prompt>\n" + current_pv.get("body", "") + "\n</current_prompt>\n\n"
         + ("== 失败证据（本轮为什么改）==\n" + "\n\n".join(fail_blocks)
            if fail_blocks else "== 失败证据 ==\n（本轮无失败案例证据）")
@@ -356,7 +380,7 @@ def propose_revision(db: DB, model_config: dict, current_pv: dict, project: dict
     """
     messages = build_optimizer_messages(current_pv, project, rubric, evidence, history, length_limit)
     try:
-        result = call_model(db, "optimizer", model_config, messages, {}, run_id,
+        result = call_model(db, "optimizer", model_config, messages, dict(model_config.get("params") or {}), run_id,
                             logical_id or new_id("lrq"), "search", budget, ledger)
     except ProviderError as e:
         if logical_id and e.code in ("NETWORK", "TIMEOUT"):
@@ -366,9 +390,11 @@ def propose_revision(db: DB, model_config: dict, current_pv: dict, project: dict
         return {"ok": False, "reason": "改写失败：优化模型输出被截断，本轮未产生候选"}
     try:
         data = json.loads(result.text)
-        new_body = str(data["new_body"])
-        hypothesis = str(data.get("hypothesis", ""))
-        change_summary = str(data.get("change_summary", ""))
+        new_body = data["new_body"]
+        hypothesis = data.get("hypothesis", "")
+        change_summary = data.get("change_summary", "")
+        if not all(isinstance(value, str) for value in (new_body, hypothesis, change_summary)):
+            raise ValueError('改写正文与说明必须为文本')
     except (ValueError, KeyError, TypeError):
         return {"ok": False,
                 "reason": "改写失败：优化模型未返回约定的JSON结构（hypothesis/new_body），"
@@ -432,6 +458,8 @@ def score_prompt(db: DB, project: dict, prompt_version: dict, item_ids: list[str
     """在固定样本上生成+评价，返回汇总与逐案例明细（供回退检查与证据追溯）。"""
     from .domain import DataService
     data_svc = DataService(db)
+    rubric_row = db.one('SELECT schema_json FROM rubrics WHERE id=?', (rubric_id,))
+    protocol = content_protocol(json.loads(rubric_row[0])) if rubric_row else None
     scores, usable, n, n_scored, severe, failures = [], 0, 0, 0, 0, []
     items_detail = []
     for iid in item_ids:
@@ -451,10 +479,13 @@ def score_prompt(db: DB, project: dict, prompt_version: dict, item_ids: list[str
             verified_item(db, project["id"], iid, case_bindings)
         n += 1
         entry = {"item_id": iid, "case_id": item["case_id"], "output_id": gen["id"],
+                 "runtime_input": dict(item["runtime_input"]),
                  "gen_status": gen["status"], "score": None, "usable": None,
                  "severe": None, "eval_abstain": True, "dims": {}}
         if gen["status"] != "ok":
             entry.update(score=0.0, usable=False, severe=False)
+            entry['diagnosis'] = diagnosis({'abstain': True, 'error': 'generation_failure:' + gen['status']},
+                                           gen.get('text', ''), json.loads(rubric_row[0]))
             items_detail.append(entry)
             continue  # 生成失败属于任务失败；纯评价失败才是unknown。
         out_row = db.one("SELECT text FROM outputs WHERE id=?", (gen["id"],))
@@ -467,6 +498,7 @@ def score_prompt(db: DB, project: dict, prompt_version: dict, item_ids: list[str
                                logical_id=f"{execution_key}:evaluation:{prompt_version['id']}:{iid}" if execution_key else None,
                                pause_on_unconfirmed=execution_key is not None)
         if scored.get("abstain"):
+            entry['diagnosis'] = scored.get('diagnosis')
             items_detail.append(entry)
             continue
         n_scored += 1
@@ -478,6 +510,11 @@ def score_prompt(db: DB, project: dict, prompt_version: dict, item_ids: list[str
         entry["eval_abstain"] = False
         from .providers import has_severe_error, is_usable
         u = is_usable(scored)
+        if scored.get('task_protocol'):
+            s = float(u) if u is not None else 0.0
+            scores[-1] = s
+            entry['score'] = s
+        entry['diagnosis'] = scored.get('diagnosis')
         entry["usable"] = u
         sv = has_severe_error(out_row["text"], scored)
         entry["severe"] = sv
@@ -492,6 +529,8 @@ def score_prompt(db: DB, project: dict, prompt_version: dict, item_ids: list[str
         for iid in item_ids:
             verified_item(db, project["id"], iid, case_bindings)
     return {"score": (sum(scores) / n) if n else 0.0,
+            'metric_label': '直接可用率' if protocol else '平均分',
+            'task_protocol': protocol,
             "usable_rate": usable / n if n else 0.0, "n": n, "n_scored": n_scored,
             "evaluation_coverage": n_scored / n if n else 0.0,
             "severe": severe, "failures": failures, "items": items_detail,
@@ -503,7 +542,10 @@ def decide_keep(prev: dict, cand: dict, min_delta: float) -> dict:
 
     底线：原有正确案例不得回退；严重错误不得增加。归因与依据写入 rationale。
     """
+    metric_label = cand.get('metric_label', '平均分')
     regressions = cand.get("regressions", 0)
+    from prompt_core.content_protocol import regression_allowed
+    allowed = regression_allowed(regressions, cand.get('n',0), cand.get('task_protocol'))
     severe_delta = (cand.get("severe") or 0) - (prev.get("severe") or 0)
     score_gain = (cand.get("score") or 0.0) - (prev.get("score") or 0.0)
     fixed = cand.get("fixed_problems", 0)
@@ -511,25 +553,29 @@ def decide_keep(prev: dict, cand: dict, min_delta: float) -> dict:
     coverage_valid = cand.get("evaluation_coverage", 1.0) >= prev.get("evaluation_coverage", 1.0)
     if not coverage_valid:
         decision, rationale = "discarded", "候选评价覆盖率下降，不能通过遗漏难例提高分数；补齐评价后再比较"
-    elif score_gain > min_delta and regressions == 0 and severe_delta <= 0:
+    elif cand.get('task_protocol') and cand.get('severe',0) > 0:
+        decision, rationale = 'discarded', '候选触发严重错误底线，普通质量回退容忍量不能抵消严重错误'
+    elif score_gain > min_delta and allowed and severe_delta <= 0:
         decision, rationale = "kept", (
-            f"平均分 {prev.get('score'):.3f}→{cand.get('score'):.3f}（+{score_gain:.3f}，"
+            f"{metric_label} {prev.get('score'):.3f}→{cand.get('score'):.3f}（+{score_gain:.3f}，"
             f"超过阈值{min_delta}）；专家问题解决 {fixed}/{open_before}；"
             f"原有正确案例回退 {regressions} 条；严重错误 {prev.get('severe')}→{cand.get('severe')}；"
-            f"长度 {prev.get('length')}→{cand.get('length')} 字：超过阈值且无回退，保留为新最优")
-    elif regressions > 0:
+            f"长度 {prev.get('length')}→{cand.get('length')} 字：超过阈值且回退符合事前范围，保留为新最优")
+    elif not allowed:
         decision, rationale = "discarded", (
-            f"平均分 {prev.get('score'):.3f}→{cand.get('score'):.3f}，但原有正确案例回退 "
+            f"{metric_label} {prev.get('score'):.3f}→{cand.get('score'):.3f}，但原有正确案例回退 "
             f"{regressions} 条：底线被破坏，淘汰（§8.6 防止越改越差）")
     elif severe_delta > 0:
         decision, rationale = "discarded", (
             f"严重错误 {prev.get('severe')}→{cand.get('severe')}：严重问题不能由其他高分抵消，淘汰")
     elif score_gain <= min_delta:
         decision, rationale = "discarded", (
-            f"平均分 {prev.get('score'):.3f}→{cand.get('score'):.3f}（+{score_gain:.3f}，"
+            f"{metric_label} {prev.get('score'):.3f}→{cand.get('score'):.3f}（+{score_gain:.3f}，"
             f"未超过阈值{min_delta}），问题解决 {fixed}/{open_before}：改善不足以抵消变化成本，淘汰")
     else:
         decision, rationale = "discarded", "未通过保留条件，淘汰"
+    if cand.get('task_protocol'):
+        rationale += f"；普通质量回退 {regressions}/{cand.get('n',0)}，事前容忍上限 {cand['task_protocol'].get('max_regression_fraction',0):.1%}；严重错误单独阻断"
     return {"decision": decision, "rationale": rationale,
             "score_gain": score_gain, "regressions": regressions,
             "severe_delta": severe_delta}

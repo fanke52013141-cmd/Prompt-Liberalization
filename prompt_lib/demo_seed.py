@@ -148,7 +148,9 @@ def seed_demo(db: DB | None = None) -> dict:
     kept = [c for c in run["candidates"] if c.get("decision") == "kept"]
     target = kept[0]["candidate_id"] if kept else "baseline"
     rsvc.lock_candidate(run["id"], target)
-    rep = AcceptanceService(db).accept(run["id"])
+    demo_batch = [row[0] for row in db.query(
+        "SELECT item_id FROM sealed_artifacts WHERE project_id=? AND access_state='sealed'", (pid,))]
+    rep = AcceptanceService(db).accept(run["id"], demo_batch)
     cand_pv = run["baseline_prompt_id"] if target == "baseline" else \
         [c for c in run["candidates"] if c["candidate_id"] == target][0]["prompt_version_id"]
     if rep["decision"] == "verified_improvement":

@@ -1,5 +1,6 @@
 """优化1.0 改造验收测试：自由任务、完整证据优化器、显式改写失败、长度控制、
 回退检查、ABCD 评级、人工参与、停止原因、五步进度与问题级统计（§13/§15）。"""
+from .conftest import accept_fixture_batch
 import json
 import sys
 import time
@@ -345,19 +346,19 @@ def test_abcd_auto_suggestion_rules(client):
 
 # ---------------- 五步进度与问题级统计（§4.2/§9.3）----------------
 
-def test_progress_endpoint_five_steps(client):
+def test_progress_endpoint_six_steps_preserves_legacy_readability(client):
     s = setup_project_with_data(client)
     pid = s["pid"]
     pr = client.get(f"{API}/projects/{pid}/progress").json()
     keys = [st["key"] for st in pr["steps"]]
-    assert keys == ["prepare", "confirm_eval", "baseline", "optimize", "verify"]
-    assert pr["current"] == "baseline"  # 材料+标准已就绪，下一步原始测评
+    assert keys == ["prepare", "confirm_eval", "baseline", "optimize", "verify", "decide"]
+    assert pr["current"] in ("prepare", "confirm_eval")  # 历史标准未自动升级为统一协议
     run = _start_raw_run(client, pid, s["prompt_id"], s["rubric_id"], s["item_ids"][:4],
                          optimization={"max_rounds": 1, "dev_sample_size": 4, "min_delta": 0.02})
     assert run["state"] == "completed"
     pr2 = client.get(f"{API}/projects/{pid}/progress").json()
     by_key = {st["key"]: st["done"] for st in pr2["steps"]}
-    assert by_key["prepare"] and by_key["confirm_eval"] and by_key["baseline"]
+    assert not by_key["confirm_eval"] and not by_key["baseline"]  # 旧均分运行不冒充新协议完成
     assert by_key["optimize"]  # 第1轮保留了候选
     assert not by_key["verify"]
 
@@ -375,7 +376,7 @@ def test_acceptance_reports_problem_stats_and_evidence_scope(client):
     assert run["state"] == "completed"
     target = max(run["candidates"], key=lambda c: c["score"])["candidate_id"]
     client.post(f"{API}/runs/{run['id']}/lock", json={"candidate_id": target})
-    rep = client.post(f"{API}/runs/{run['id']}/accept").json()
+    rep = accept_fixture_batch(client, f"{API}/runs/{run['id']}/accept").json()
     st = rep["stats"]
     ps = st["problem_stats"]
     assert ps["total_registered"] >= 1
@@ -394,7 +395,7 @@ def test_acceptance_without_registered_problems_notes_scope(client):
                          optimization={"max_rounds": 0, "dev_sample_size": 4})
     assert run["state"] == "completed"
     client.post(f"{API}/runs/{run['id']}/lock", json={"candidate_id": "baseline"})
-    rep = client.post(f"{API}/runs/{run['id']}/accept").json()
+    rep = accept_fixture_batch(client, f"{API}/runs/{run['id']}/accept").json()
     ps = rep["stats"]["problem_stats"]
     assert ps["total_registered"] == 0
     assert "不强行套用" in ps["note"]
@@ -453,7 +454,7 @@ def test_demo_seed_idempotent_and_complete(client):
     rel = client.get(f"{API}/projects/{pid}/releases").json()
     assert rel["current"] or rel["history"]
     pr = client.get(f"{API}/projects/{pid}/progress").json()
-    assert all(s["done"] for s in pr["steps"]), pr
+    assert not pr["complete"] and not next(step for step in pr["steps"] if step["key"] == "confirm_eval")["done"]  # 旧演示不静默获得新协议
 
 
 # ---------------- 自定义任务的评价标准草案（演练中发现的阻断性 bug 回归） ----------------
@@ -492,7 +493,7 @@ def test_run_budget_state_matches_ledger_after_run(client):
     target = "baseline" if run["stop_reason"] == "no_improvement" \
         else max(run["candidates"], key=lambda c: c["score"])["candidate_id"]
     client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={"candidate_id": target})
-    acc = client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
+    acc = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert acc.status_code == 202, acc.text
     from prompt_lib.db import get_db
     db = get_db()

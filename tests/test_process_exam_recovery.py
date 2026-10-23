@@ -107,7 +107,8 @@ def test_killed_service_recovers_partial_exam_and_reuses_confirmed_model_result(
 
         def begin_exam():
             try:
-                request('POST', f'/runs/{rid}/accept', timeout=30)
+                materials=request('GET', f"/projects/{data['pid']}/exam-materials")
+                request('POST', f'/runs/{rid}/accept', {'batch_item_ids':[item['id'] for item in materials['items']]}, timeout=30)
             except OSError as exc:
                 caller_errors.append(exc)
 

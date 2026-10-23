@@ -257,7 +257,8 @@ class DB:
         with self._lock:
             existing = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='projects'").fetchone()
             migrations = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone()
-            required = ("main_001_legacy_columns", "main_002_money_reservations", "main_003_call_receipts", "main_004_acceptance_jobs", "main_005_acceptance_state", "main_006_usage_reconciliation", "main_007_response_reconciliation", "main_008_retry_authorization", "main_009_human_acceptance", "main_010_severity_audits", "main_011_severity_gold_arbitration")
+            required = ("main_001_legacy_columns", "main_002_money_reservations", "main_003_call_receipts", "main_004_acceptance_jobs", "main_005_acceptance_state", "main_006_usage_reconciliation", "main_007_response_reconciliation", "main_008_retry_authorization", "main_009_human_acceptance", "main_010_severity_audits", "main_011_severity_gold_arbitration", "main_012_dataset_exposures", "main_013_exam_sequences", "main_014_workflow_decisions", "main_015_learning_transfers")
+            required = (*required, 'main_016_exam_families', 'main_017_exam_family_links', 'main_018_exam_family_floor')
             current = migrations and self._conn.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE version IN (" + ",".join("?" for _ in required) + ")",
                 required).fetchone()[0] == len(required)
@@ -310,7 +311,39 @@ class DB:
                 )), ("main_011_severity_gold_arbitration", (
                     add_column("annotations", "supersedes_id", "TEXT NOT NULL DEFAULT ''"),
                     sql("CREATE INDEX IF NOT EXISTS annotations_supersedes ON annotations(supersedes_id)"),
+                )), ("main_012_dataset_exposures", (
+                    sql("CREATE TABLE dataset_exposures (item_id TEXT NOT NULL, project_id TEXT NOT NULL, "
+                        "run_id TEXT NOT NULL, purpose TEXT NOT NULL, task_hash TEXT NOT NULL, "
+                        "input_hash TEXT NOT NULL, reference_hash TEXT NOT NULL, source_group_id TEXT NOT NULL, "
+                        "created_at TEXT NOT NULL, PRIMARY KEY(item_id,run_id,purpose))"),
+                    sql("CREATE INDEX dataset_exposures_input ON dataset_exposures(task_hash,input_hash)"),
+                    sql("CREATE INDEX dataset_exposures_source ON dataset_exposures(project_id,source_group_id)"),
+                )), ("main_013_exam_sequences", (
+                    add_column("acceptance_jobs", "family_index", "INTEGER NOT NULL DEFAULT 0"),
+                    add_column("acceptance_jobs", "alpha_threshold", "REAL NOT NULL DEFAULT 0.05"),
+                )), ("main_014_workflow_decisions", (
+                    sql("CREATE TABLE workflow_decisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, "
+                        "run_id TEXT NOT NULL UNIQUE, decision TEXT NOT NULL, candidate_ref TEXT NOT NULL DEFAULT '', "
+                        "report_ref TEXT NOT NULL DEFAULT '', release_ref TEXT NOT NULL DEFAULT '', "
+                        "context_hash TEXT NOT NULL, created_at TEXT NOT NULL)"),
+                )), ("main_015_learning_transfers", (
+                    sql("CREATE TABLE learning_transfers (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, "
+                        "report_id TEXT NOT NULL, original_item_id TEXT NOT NULL, development_item_id TEXT NOT NULL, "
+                        "feedback_id TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL, "
+                        "UNIQUE(report_id,original_item_id))"),
+                )), ('main_016_exam_families', (
+                    sql('CREATE TABLE exam_family_members (project_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, created_at TEXT NOT NULL)'),
+                    sql('CREATE TABLE exam_family_slots (job_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, slot_index INTEGER NOT NULL, project_id TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(family_id,slot_index))'),
+                )), ('main_017_exam_family_links', (
+                    sql('CREATE TABLE exam_family_links (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL)'),
+                )), ('main_018_exam_family_floor', (
+                    add_column('exam_family_links','budget_floor','INTEGER NOT NULL DEFAULT 0'),
                 ))])
+            from .exam_families import backfill as backfill_exam_families
+            backfill_exam_families(self._conn)
+            from .dataset_policy import backfill_search_uses
+            backfill_search_uses(self._conn)
+            self._conn.commit()
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.commit()
 

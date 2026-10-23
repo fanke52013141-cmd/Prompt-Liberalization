@@ -89,7 +89,7 @@ class PromptAdapter:
             if self.train.get(item.get("id")) != item:
                 raise ValueError("选择或封存数据不能进入反思。")
             result = trace["result"]
-            records.append({"Inputs": item["input"],
+            records.append({'Case ID': item['id'], "Inputs": item["input"],
                             "Generated Outputs": result.get("output", ""),
                             "Feedback": {"score": result["score"],
                                          "status": result.get("status", "unknown"),

@@ -7,6 +7,7 @@
 自检：python server.py --check
 """
 import json
+import hashlib
 import math
 import os
 import re
@@ -22,6 +23,9 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(BASE_DIR))
+from prompt_core.statistics import binary_rating, summarize_pairs
+from prompt_core.migrations import add_column, apply_migrations, sql
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DATA_DIR = os.environ.get("PROMPT_LAB_DATA") or os.path.join(BASE_DIR, "data")
 DB_PATH = os.path.join(DATA_DIR, "lab.db")
@@ -56,6 +60,12 @@ def db():
 
 def init_db():
     conn = db()
+    existing = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompts'").fetchone()
+    migrated = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone()
+    current = migrated and conn.execute("SELECT 1 FROM schema_migrations WHERE version='lite_001_evidence_boundaries'").fetchone()
+    if existing and not current:
+        from prompt_core.backup import backup_database, verify_backup
+        verify_backup(backup_database(DB_PATH, os.path.join(DATA_DIR, "backups", "evidence-upgrade-" + str(time.time_ns()))))
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS settings(
@@ -118,6 +128,11 @@ def init_db():
           feedback TEXT, edited_text TEXT, case_id INTEGER, created_at TEXT);
         """
     )
+    apply_migrations(conn, [("lite_001_evidence_boundaries", (
+        add_column("cases", "source_group_id", "TEXT NOT NULL DEFAULT ''"),
+        sql("CREATE TABLE adoption_events (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt_id INTEGER NOT NULL, "
+            "version_id INTEGER NOT NULL, run_id INTEGER, mode TEXT NOT NULL, content_hash TEXT NOT NULL, created_at TEXT NOT NULL)"),
+    ))])
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings(k, v) VALUES(?,?)", (k, v))
     conn.commit()
@@ -451,6 +466,26 @@ def exact_binom_two_sided(k, n):
     return min(1.0, total)
 
 
+def input_fingerprint(text):
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def exam_exposure(conn, pid):
+    """Old explore runs did not update used_in; include durable runs and outputs."""
+    used_ids = set()
+    for run in conn.execute("SELECT case_ids FROM runs WHERE prompt_id=?", (pid,)):
+        used_ids.update(json.loads(run[0] or "[]"))
+    used_ids.update(row[0] for row in conn.execute("SELECT DISTINCT o.case_id FROM outputs o JOIN cases c ON c.id=o.case_id WHERE c.prompt_id=?", (pid,)))
+    hashes, groups = set(), set()
+    for row in conn.execute("SELECT * FROM cases WHERE prompt_id=?", (pid,)):
+        if row["id"] in used_ids or json.loads(row["used_in"] or "[]") or row["source"] == "usage":
+            hashes.add(input_fingerprint(row["input_text"]))
+            if row["source_group_id"]:
+                groups.add(row["source_group_id"])
+    hashes.update(input_fingerprint(row[0]) for row in conn.execute("SELECT input_text FROM usage_log WHERE prompt_id=?", (pid,)))
+    return used_ids, hashes, groups
+
+
 def compute_verdict(conn, run):
     run_id = run["id"]
     pairs = conn.execute(
@@ -492,6 +527,23 @@ def compute_verdict(conn, run):
             tie += 1
         else:
             unknown_pref += 1
+    selected_ids = list(dict.fromkeys(json.loads(run["case_ids"] or "[]")))
+    by_case = {p["case_id"]: p for p in judged}
+    outcomes = []
+    for case_id in selected_ids:
+        pair = by_case.get(case_id)
+        if pair:
+            a, b = binary_rating(pair["rating_a"]), binary_rating(pair["rating_b"])
+            outcomes.append({"baseline": b if pair["a_is_candidate"] else a,
+                             "candidate": a if pair["a_is_candidate"] else b})
+        else:
+            sides = {}
+            for name, vid in (("baseline", run["base_version_id"]), ("candidate", run["candidate_version_id"])):
+                output = conn.execute("SELECT status FROM outputs WHERE run_id=? AND case_id=? AND version_id=?",
+                                      (run_id, case_id, vid)).fetchone()
+                sides[name] = False if output and output["status"] != "ok" else None
+            outcomes.append(sides)
+    measurement = summarize_pairs(outcomes)
     n = len(judged)
     p_pref = exact_binom_two_sided(cand_better, cand_better + base_better)
     disc = improved + regressed
@@ -509,7 +561,7 @@ def compute_verdict(conn, run):
     sel_total = len(json.loads(run["case_ids"] or "[]"))
     missing = sel_total - len(pairs)
     if missing > 0:
-        lines.append("另有 %d 条没比成（那边的输出没生成成功），不计入上面的结论。" % missing)
+        lines.append("另有 %d 条没比成，仍保留在总数和未知界限中；不能只用成功结果代表整轮表现。" % missing)
 
     def level():
         if n < 5:
@@ -525,6 +577,8 @@ def compute_verdict(conn, run):
         return "no_diff"
 
     lv = level()
+    if regressed > improved:
+        lv = "worse" if p_usable is not None and p_usable < 0.05 else "lean_no"
     too_ambiguous = n >= 5 and unknown_pref * 2 > n
     if too_ambiguous:
         headline = "很多份都说不上来——先弄清楚「什么样算能用」，比了才有意义。"
@@ -538,12 +592,13 @@ def compute_verdict(conn, run):
             "lean_yes": "看起来新版更好——但这只是探索，还不能算证明。",
             "lean_no": "看起来新版不占优——这只是探索，仅供参考。",
             "no_diff": "这轮没比出明显差别，仅供参考。",
+            "worse": "新版可用性或偏好明显退步，建议保留原版。",
         }[lv]
         tail = ("新版还没考过试，最多当参考。想更有把握，攒够例子后用「考个试」验证。")
     else:
         headline = {
             "too_few": "比较的份数太少（少于 5 份），说明不了问题。",
-            "proof": "新版确实更好——碰运气出现这种结果的概率不到 5%。" if cand_better > base_better else "",
+            "proof": "这批例子上出现偏好差异；还不能据此证明新版更可用。",
             "lean_yes": "新版看起来好一些，但还没到「不太可能是碰运气」的程度。建议再攒些例子。",
             "lean_no": "新版看起来不占优，建议保留原版。",
             "no_diff": "没比出明显差别：新版没有比原版更好。",
@@ -553,13 +608,14 @@ def compute_verdict(conn, run):
             else "保留原版没有损失，已完成的比较都记录在案。"
     if p_pref is not None and n >= 5:
         pct = ("%.1f" % (p_pref * 100)).rstrip("0").rstrip(".")
-        lines.append("如果是碰运气，出现这种「谁更好」分布的概率约 %s%%。%s"
-                     % (pct, "（低于 5% 才算「不太可能是碰运气」）"))
-    can_adopt = (kind == "validate") and lv in ("proof",) and n >= 15
-    sample_warning = ""
-    if kind == "validate" and n < 15:
-        sample_warning = ("这次只比了 %d 份。经验上至少 15 份才能粗略判断，20 份以上更可靠；"
-                          "想发现小幅提升需要更多。所以这次先不能转正——攒够例子再考一次更稳妥。" % n)
+        lines.append("偏好分布的描述性双侧检验 p=%s%%；它不代表新版更好的概率，也不替代可用性和独立验证。" % pct)
+    # This legacy workflow has no frozen confirmatory/risk protocol. Never
+    # upgrade preference evidence to verified adoption, whatever its count.
+    can_adopt = False
+    sample_warning = ("当前轻量入口尚未绑定完整的事前验证协议和关键错误核验；无论比较多少份，"
+                      "本轮都只供探索和试用。需要验证采用时，请使用主版本的独立验证流程。")
+    if kind == "validate":
+        tail = "可保存试用或保留原版；自行设为使用版本仍标记为未独立验证。"
     verdict = {
         "headline": headline,
         "tail": tail,
@@ -574,6 +630,8 @@ def compute_verdict(conn, run):
         "p_pref": p_pref, "p_usable": p_usable,
         "improved_case_ids": improved_ids, "regressed_case_ids": regressed_ids,
         "can_adopt": can_adopt, "sample_warning": sample_warning,
+        "measurement": measurement, "verification_status": "unverified",
+        "evidence_scope": "case_comparison_without_confirmatory_protocol",
     }
     return verdict
 
@@ -737,6 +795,7 @@ def api_list_prompts(handler, m):
             v_trial = conn.execute("SELECT version_no FROM versions WHERE id=?",
                                    (r["trial_version_id"],)).fetchone()
         out.append({"id": r["id"], "name": r["name"], "note": r["note"],
+                    "verification_status": "unverified",
                     "cases": n_cases, "usage": n_usage,
                     "official_v": v_off["version_no"] if v_off else None,
                     "trial_v": v_trial["version_no"] if v_trial else None,
@@ -775,21 +834,42 @@ def api_get_prompt(handler, m):
         "SELECT id, version_no, label, origin, note, created_at, LENGTH(content) sz"
         " FROM versions WHERE prompt_id=? ORDER BY version_no", (pid,)).fetchall()
     cases = conn.execute(
-        "SELECT id, input_text, reference_text, source, used_in, created_at FROM cases"
+        "SELECT id, input_text, reference_text, source, source_group_id, used_in, created_at FROM cases"
         " WHERE prompt_id=? ORDER BY id DESC", (pid,)).fetchall()
+    used_ids, used_hashes, used_groups = exam_exposure(conn, pid)
+    public_cases = []
+    seen_inputs, seen_groups = set(), set()
+    for case in cases:
+        value = dict(case)
+        fingerprint, group = input_fingerprint(case["input_text"]), case["source_group_id"]
+        eligible = (case["id"] not in used_ids and fingerprint not in used_hashes and
+                    fingerprint not in seen_inputs and (not group or group not in used_groups | seen_groups))
+        value["eligible_for_exam"] = eligible
+        if eligible:
+            seen_inputs.add(fingerprint)
+            if group:
+                seen_groups.add(group)
+        public_cases.append(value)
     runs = conn.execute(
         "SELECT id, kind, state, base_version_id, candidate_version_id, cap_type, cap_value,"
         " spent_requests, error, verdict, created_at, updated_at FROM runs"
         " WHERE prompt_id=? ORDER BY id DESC", (pid,)).fetchall()
+    public_runs = []
+    for run in runs:
+        value = dict(run)
+        if value["verdict"]:
+            value["verdict"] = json.dumps(compute_verdict(conn, get_run(conn, run["id"])), ensure_ascii=False)
+        public_runs.append(value)
     conn.close()
     return {"ok": True,
             "prompt": {"id": r["id"], "name": r["name"], "note": r["note"],
                        "official_version_id": r["official_version_id"],
+                       "verification_status": "unverified",
                        "trial_version_id": r["trial_version_id"],
                        "use_pref": r["use_pref"]},
             "versions": [dict(v) for v in versions],
-            "cases": [dict(c) for c in cases],
-            "runs": [dict(x) for x in runs]}
+            "cases": public_cases,
+            "runs": public_runs}
 
 
 @route("GET", r"/api/prompts/(\d+)/versions/(\d+)")
@@ -836,9 +916,10 @@ def api_add_cases(handler, m):
             conn.close()
             raise ApiError("有一条例子超过 2 万字，先拆小或精简再贴。")
         conn.execute(
-            "INSERT INTO cases(prompt_id, input_text, reference_text, source, created_at)"
-            " VALUES(?,?,?,?,?)",
-            (pid, text, str(it.get("reference") or ""), str(it.get("source") or "pasted"), now()))
+            "INSERT INTO cases(prompt_id, input_text, reference_text, source, source_group_id, created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (pid, text, str(it.get("reference") or ""), str(it.get("source") or "pasted"),
+             str(it.get("source_group_id") or "").strip(), now()))
         saved += 1
     conn.commit()
     conn.close()
@@ -853,26 +934,30 @@ def api_adopt(handler, m):
     pid = int(m.group(1))
     b = jbody(handler)
     vid = b.get("version_id")
-    force = bool(b.get("force"))
+    force = b.get("force") is True
     conn = db()
-    prompt_row(conn, pid)
-    v = version_row(conn, vid, pid)
-    verified = False
-    if b.get("run_id"):
-        run = conn.execute("SELECT * FROM runs WHERE id=?", (b["run_id"],)).fetchone()
-        if run and run["kind"] == "validate" and run["verdict"]:
-            vd = json.loads(run["verdict"])
-            verified = vd.get("can_adopt")
-    if not verified and not force:
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        prompt_row(conn, pid)
+        v = version_row(conn, vid, pid)
+        if b.get("run_id"):
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (b["run_id"],)).fetchone()
+            if not run or run["prompt_id"] != pid or run["candidate_version_id"] != vid or run["kind"] != "validate":
+                raise ApiError("这份比较记录不属于当前提示词和候选版本，不能用于采用。", 409)
+        if not force:
+            return {"ok": False, "need_force": True,
+                    "verification_status": "unverified",
+                    "message": "轻量比较尚不构成独立验证。可以自行设为使用版本，但会一直标记为未验证；也可保留试用版。"}
+        conn.execute("UPDATE prompts SET official_version_id=? WHERE id=?", (vid, pid))
+        conn.execute("UPDATE versions SET label='历史使用版' WHERE prompt_id=? AND label IN ('正式','使用中（未验证）')", (pid,))
+        conn.execute("UPDATE versions SET label='使用中（未验证）' WHERE id=?", (vid,))
+        conn.execute("INSERT INTO adoption_events(prompt_id,version_id,run_id,mode,content_hash,created_at) VALUES(?,?,?,'manual_unverified',?,?)",
+                     (pid, vid, b.get("run_id"), input_fingerprint(v["content"]), now()))
+        conn.commit()
+        return {"ok": True, "verification_status": "unverified", "mode": "manual_unverified",
+                "message": "已把 v%s 设为当前使用版（未独立验证）。原版本和采用记录均已保留。" % v["version_no"]}
+    finally:
         conn.close()
-        return {"ok": False, "need_force": True,
-                "message": "这个版本还没有通过「考个试」。没考过试就转正，等于没验证就上岗，确定要这样吗？"}
-    conn.execute("UPDATE prompts SET official_version_id=? WHERE id=?", (vid, pid))
-    conn.execute("UPDATE versions SET label='正式' WHERE prompt_id=? AND label='正式'", (pid,))
-    conn.execute("UPDATE versions SET label='正式' WHERE id=?", (vid,))
-    conn.commit()
-    conn.close()
-    return {"ok": True, "message": "已把 v%s 设为正式版。随时可以回滚。" % v["version_no"]}
 
 
 @route("POST", r"/api/prompts/(\d+)/set_trial")
@@ -914,70 +999,86 @@ def api_create_run(handler, m):
     if kind not in ("explore", "validate"):
         raise ApiError("运行类型不对。")
     conn = db()
-    prompt_row(conn, pid)
-    s = get_settings(conn)
-    if not api_ready(s):
-        conn.close()
-        raise ApiError("还没配置 AI 接口。请先到「设置」里填好接口地址、密钥和模型名。")
-    base_vid = b.get("base_version_id")
-    version_row(conn, base_vid, pid)
-    cand_vid = b.get("candidate_version_id")
-    if kind == "validate":
-        if not cand_vid:
-            conn.close()
-            raise ApiError("考试需要指定要检验的试用版。")
-        version_row(conn, cand_vid, pid)
-    case_ids = b.get("case_ids") or []
-    if kind == "explore" and not (2 <= len(case_ids) <= 8):
-        conn.close()
-        raise ApiError("探索比较贴 2—8 个例子就行，太多会白花钱。")
-    if kind == "validate" and len(case_ids) < 5:
-        conn.close()
-        raise ApiError("考试至少需要 5 份没用过的新例子（建议 20 份以上）。")
-    ok_cases = []
-    ok_case_ids = []
-    for cid in case_ids:
-        c = conn.execute("SELECT * FROM cases WHERE id=? AND prompt_id=?",
-                         (cid, pid)).fetchone()
-        if not c:
-            conn.close()
-            raise ApiError("有例子不存在，请刷新后重试。")
-        ok_cases.append(c)
-        ok_case_ids.append(c["id"])
-    if kind == "validate":
-        for c in ok_cases:
-            used = json.loads(c["used_in"] or "[]")
-            for r2 in conn.execute(
-                    "SELECT id FROM runs WHERE kind='validate' AND prompt_id=?",
-                    (pid,)).fetchall():
-                if r2["id"] in used:
-                    conn.close()
-                    raise ApiError(
-                        "有例子已经参加过之前的考试。考过的例子再用就不算新证据了，请换没考过的新例子。")
-    cap_type = str(b.get("cap_type") or s["cap_type"])
-    if cap_type == "money":
-        pi, po = unit_price(s)
-        if pi is None and po is None:
-            cap_type = "requests"
     try:
-        cap_value = float(b.get("cap_value") if b.get("cap_value") is not None
-                          else s["cap_value"])
-    except (TypeError, ValueError):
-        cap_value = 40.0
-    cur = conn.execute(
-        "INSERT INTO runs(prompt_id, kind, base_version_id, candidate_version_id, state,"
-        " cap_type, cap_value, case_ids, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (pid, kind, base_vid, cand_vid, "ready", cap_type, cap_value,
-         json.dumps(ok_case_ids), now(), now()))
-    run_id = cur.lastrowid
-    if kind == "validate":
+        conn.execute("BEGIN IMMEDIATE")
+        prompt_row(conn, pid)
+        s = get_settings(conn)
+        if not api_ready(s):
+            conn.close()
+            raise ApiError("还没配置 AI 接口。请先到「设置」里填好接口地址、密钥和模型名。")
+        base_vid = b.get("base_version_id")
+        version_row(conn, base_vid, pid)
+        cand_vid = b.get("candidate_version_id")
+        if kind == "validate":
+            if not cand_vid:
+                conn.close()
+                raise ApiError("考试需要指定要检验的试用版。")
+            version_row(conn, cand_vid, pid)
+        case_ids = b.get("case_ids") or []
+        if (not isinstance(case_ids, list) or any(type(cid) is not int for cid in case_ids)
+                or len(set(case_ids)) != len(case_ids)):
+            conn.close()
+            raise ApiError("请选择不重复的案例编号；重复提交同一条例子不能增加独立证据。")
+        if kind == "explore" and not (2 <= len(case_ids) <= 8):
+            conn.close()
+            raise ApiError("探索比较贴 2—8 个例子就行，太多会白花钱。")
+        if kind == "validate" and len(case_ids) < 5:
+            conn.close()
+            raise ApiError("考试至少需要 5 份没用过的新例子（建议 20 份以上）。")
+        ok_cases = []
+        ok_case_ids = []
+        for cid in case_ids:
+            c = conn.execute("SELECT * FROM cases WHERE id=? AND prompt_id=?",
+                             (cid, pid)).fetchone()
+            if not c:
+                conn.close()
+                raise ApiError("有例子不存在，请刷新后重试。")
+            ok_cases.append(c)
+            ok_case_ids.append(c["id"])
+        if kind == "validate":
+            used_ids, hashes, groups = exam_exposure(conn, pid)
+            selected_hashes, selected_groups = set(), set()
+            for c in ok_cases:
+                fingerprint = input_fingerprint(c["input_text"])
+                group = c["source_group_id"]
+                if c["id"] in used_ids or fingerprint in hashes or group and group in groups:
+                    conn.close()
+                    raise ApiError("有例子已绑定探索、使用反馈或考过试；重新导入或换编号也不算新证据，请补充新来源。")
+                if fingerprint in selected_hashes or group and group in selected_groups:
+                    conn.close()
+                    raise ApiError("这些例子包含相同内容或同一来源，不能按多份独立材料重复计数。")
+                selected_hashes.add(fingerprint)
+                if group:
+                    selected_groups.add(group)
+        cap_type = str(b.get("cap_type") or s["cap_type"])
+        if cap_type == "money":
+            pi, po = unit_price(s)
+            if pi is None and po is None:
+                cap_type = "requests"
+        try:
+            cap_value = float(b.get("cap_value") if b.get("cap_value") is not None
+                              else s["cap_value"])
+        except (TypeError, ValueError):
+            conn.close()
+            raise ApiError("请输入有效的正数上限。")
+        if not math.isfinite(cap_value) or cap_value <= 0 or cap_type not in ("money", "requests"):
+            conn.close()
+            raise ApiError("上限须为有限正数，类型须为次数或金额。")
+        cur = conn.execute(
+            "INSERT INTO runs(prompt_id, kind, base_version_id, candidate_version_id, state,"
+            " cap_type, cap_value, case_ids, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (pid, kind, base_vid, cand_vid, "ready", cap_type, cap_value,
+             json.dumps(ok_case_ids), now(), now()))
+        run_id = cur.lastrowid
         for c in ok_cases:
             used = json.loads(c["used_in"] or "[]")
             used.append(run_id)
             conn.execute("UPDATE cases SET used_in=? WHERE id=?", (json.dumps(used), c["id"]))
-    conn.commit()
-    conn.close()
-    return {"ok": True, "run_id": run_id}
+        conn.commit()
+        conn.close()
+        return {"ok": True, "run_id": run_id}
+    finally:
+        conn.close()
 
 
 @route("GET", r"/api/runs/(\d+)")
@@ -1002,8 +1103,11 @@ def api_get_run(handler, m):
         (run_id,)).fetchone()["c"]
     pairs_total = conn.execute(
         "SELECT COUNT(*) c FROM pairs WHERE run_id=?", (run_id,)).fetchone()["c"]
+    public_run = dict(run)
+    if public_run["verdict"]:
+        public_run["verdict"] = json.dumps(compute_verdict(conn, run), ensure_ascii=False)
     conn.close()
-    return {"ok": True, "run": dict(run), "cases_total": total,
+    return {"ok": True, "run": public_run, "cases_total": total,
             "base_done": base_done, "cand_done": cand_done,
             "pairs_total": pairs_total, "pairs_judged": pairs_judged}
 
@@ -1306,8 +1410,9 @@ def api_run_verdict(handler, m):
     if not run["verdict"]:
         conn.close()
         return {"ok": True, "verdict": None}
+    verdict = compute_verdict(conn, run)
     conn.close()
-    return {"ok": True, "verdict": json.loads(run["verdict"])}
+    return {"ok": True, "verdict": verdict}
 
 
 @route("POST", r"/api/runs/(\d+)/save_trial")
@@ -1345,14 +1450,14 @@ def api_exams(handler, m):
             (r["pid"],)).fetchone()["c"]
         fresh = 0
         if r["trial_version_id"]:
-            validate_ids = {x["id"] for x in conn.execute(
-                "SELECT id FROM runs WHERE kind='validate' AND prompt_id=?",
-                (r["pid"],)).fetchall()}
-            for u in conn.execute("SELECT used_in FROM cases WHERE prompt_id=?",
-                                  (r["pid"],)).fetchall():
-                used = json.loads(u["used_in"] or "[]")
-                if not any(x in validate_ids for x in used):
+            ids, hashes, groups = exam_exposure(conn, r["pid"])
+            for case in conn.execute("SELECT * FROM cases WHERE prompt_id=? ORDER BY id DESC", (r["pid"],)).fetchall():
+                fingerprint, group = input_fingerprint(case["input_text"]), case["source_group_id"]
+                if case["id"] not in ids and fingerprint not in hashes and (not group or group not in groups):
                     fresh += 1
+                    hashes.add(fingerprint)
+                    if group:
+                        groups.add(group)
         last = conn.execute(
             "SELECT id, verdict FROM runs WHERE kind='validate' AND prompt_id=? AND state='done'"
             " ORDER BY id DESC LIMIT 1", (r["pid"],)).fetchone()
@@ -1362,7 +1467,7 @@ def api_exams(handler, m):
                     "trial_v": r["trial_v"], "official_v": r["official_v"],
                     "validated": validated, "fresh_cases": fresh,
                     "last_run_id": last["id"] if last else None,
-                    "last_verdict": json.loads(last["verdict"]) if last else None})
+                    "last_verdict": compute_verdict(conn, get_run(conn, last["id"])) if last else None})
     conn.close()
     return {"ok": True, "exams": out}
 
@@ -1372,9 +1477,9 @@ def pick_use_version(conn, prompt):
     if prompt["use_pref"] == "trial" and prompt["trial_version_id"]:
         return prompt["trial_version_id"], "试用版（未考试）"
     if prompt["use_pref"] == "official" and prompt["official_version_id"]:
-        return prompt["official_version_id"], "正式版"
+        return prompt["official_version_id"], "使用版（未独立验证）"
     if prompt["official_version_id"]:
-        return prompt["official_version_id"], "正式版"
+        return prompt["official_version_id"], "使用版（未独立验证）"
     if prompt["trial_version_id"]:
         return prompt["trial_version_id"], "试用版（未考试）"
     row = conn.execute("SELECT id, version_no FROM versions WHERE prompt_id=?"
