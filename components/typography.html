@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Typography — 暖阳提示词实验室</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../tailwind.config.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Geist:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body p-8 max-w-5xl mx-auto">
+
+  <header class="mb-12">
+    <h1 class="font-headline text-headline-lg text-light-on-surface mb-2">Typography</h1>
+    <p class="text-body-md text-light-on-surface-variant">
+      Typographic hierarchy pairing Space Grotesk headings, Geist body copy, and Space Mono prompt variables.
+    </p>
+  </header>
+
+  <section class="mb-12">
+    <h2 class="font-headline text-headline-md text-light-on-surface mb-2">display &amp; headline</h2>
+    <p class="text-body-sm text-light-on-surface-variant mb-6">
+      Page headers and section titles with warm espresso contrast.
+    </p>
+    <div class="flex flex-col gap-4">
+      <!-- COMPONENT: typography-display -->
+      <h1
+        data-component-id="typography-display"
+        data-component-type="typography"
+        data-component-variant="display"
+        data-design-text-token="headline-lg"
+        class="font-headline text-headline-lg text-light-on-surface text-balance"
+      >提示词优化实验室</h1>
+
+      <!-- COMPONENT: typography-section -->
+      <h2
+        data-component-id="typography-section"
+        data-component-type="typography"
+        data-component-variant="headline"
+        data-design-text-token="headline-md"
+        class="font-headline text-headline-md text-light-on-surface flex items-center gap-gutter-sm"
+      >
+        <span class="w-1 h-4 rounded-full bg-light-primary-container inline-block" aria-hidden="true"></span>
+        <span>这个工具帮你做什么</span>
+      </h2>
+    </div>
+  </section>
+
+  <section class="mb-12">
+    <h2 class="font-headline text-headline-md text-light-on-surface mb-2">body</h2>
+    <p class="text-body-sm text-light-on-surface-variant mb-6">
+      Standard paragraph copy and secondary explanations.
+    </p>
+    <div class="flex flex-col gap-3">
+      <!-- COMPONENT: typography-body -->
+      <p
+        data-component-id="typography-body"
+        data-component-type="typography"
+        data-component-variant="body"
+        data-design-text-token="body-md"
+        class="font-body text-body-md text-light-on-surface-variant text-pretty max-w-prose"
+      >你有一段正在用的提示词（比如让 AI 点评学员作业），但输出总在某些地方不满意。把它交给本系统，再给几个真实案例，系统会按你的标准自动改写并独立验证。</p>
+    </div>
+  </section>
+
+  <section class="mb-12">
+    <h2 class="font-headline text-headline-md text-light-on-surface mb-2">label &amp; mono</h2>
+    <p class="text-body-sm text-light-on-surface-variant mb-6">
+      Form labels, metadata timestamps, and prompt template variable tokens.
+    </p>
+    <div class="flex flex-wrap items-center gap-4">
+      <!-- COMPONENT: typography-label -->
+      <span
+        data-component-id="typography-label"
+        data-component-type="typography"
+        data-component-variant="label"
+        data-design-text-token="label-md"
+        class="font-label text-label-md text-light-on-surface-variant"
+      >创建于 2026-12-14 21:26</span>
+
+      <!-- COMPONENT: typography-mono -->
+      <code
+        data-component-id="typography-mono"
+        data-component-type="typography"
+        data-component-variant="mono"
+        data-design-text-token="mono-sm"
+        class="font-mono text-mono-sm px-gutter-xs py-0.5 rounded-sm bg-light-secondary-container text-light-on-secondary-container"
+      >{{字段名}}</code>
+    </div>
+  </section>
+
+</body>
+</html>

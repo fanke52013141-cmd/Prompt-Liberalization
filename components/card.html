@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Card — 暖阳提示词实验室</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../tailwind.config.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Geist:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body p-8 max-w-5xl mx-auto">
+
+  <header class="mb-12">
+    <h1 class="font-headline text-headline-lg text-light-on-surface mb-2">Card</h1>
+    <p class="text-body-md text-light-on-surface-variant">
+      Modular containers for project summaries, workflow guidance, and configuration forms.
+    </p>
+  </header>
+
+  <section class="mb-12">
+    <h2 class="font-headline text-headline-md text-light-on-surface mb-2">elevated</h2>
+    <p class="text-body-sm text-light-on-surface-variant mb-6">
+      Primary white workspace card resting on the warm ivory surface.
+    </p>
+    <div class="grid grid-cols-1 gap-4">
+      <!-- COMPONENT: card-elevated -->
+      <article
+        data-component-id="card-elevated"
+        data-component-type="card"
+        data-component-variant="elevated"
+        class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-lg shadow-sm"
+      >
+        <header class="mb-gutter-sm">
+          <h3 data-design-text-token="title-lg" class="font-title text-title-lg text-light-on-surface">示例：学员作答点评</h3>
+          <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">一份完整点评</p>
+        </header>
+        <div>
+          <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant">内置演示项目：用离线模拟数据完整走一遍优化流程。</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section class="mb-12">
+    <h2 class="font-headline text-headline-md text-light-on-surface mb-2">action</h2>
+    <p class="text-body-sm text-light-on-surface-variant mb-6">
+      Card with explicit action buttons aligned to the right or bottom footer.
+    </p>
+    <div class="grid grid-cols-1 gap-4">
+      <!-- COMPONENT: card-action -->
+      <article
+        data-component-id="card-action"
+        data-component-type="card"
+        data-component-variant="action"
+        class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-lg shadow-sm flex flex-col gap-gutter-md"
+      >
+        <header>
+          <h3 data-design-text-token="title-lg" class="font-title text-title-lg text-light-on-surface">准备例子与评价协议</h3>
+          <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">区分练习、比较和新验证来源，并冻结可执行的可用门槛。</p>
+        </header>
+        <footer class="flex items-center gap-gutter-sm">
+          <button type="button" class="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded bg-light-primary text-light-on-primary font-label">
+            <span data-design-text-token="label-lg" class="text-label-lg">进入下一步 →</span>
+          </button>
+        </footer>
+      </article>
+    </div>
+  </section>
+
+  <section class="mb-12">
+    <h2 class="font-headline text-headline-md text-light-on-surface mb-2">filled (warm callout)</h2>
+    <p class="text-body-sm text-light-on-surface-variant mb-6">
+      Tonal warm cream container for nested guidance pillars or demo notices.
+    </p>
+    <div class="grid grid-cols-1 gap-4">
+      <!-- COMPONENT: card-filled -->
+      <article
+        data-component-id="card-filled"
+        data-component-type="card"
+        data-component-variant="filled"
+        class="bg-light-surface-container-low border border-light-outline-variant rounded-md p-gutter-md"
+      >
+        <header class="mb-gutter-xs">
+          <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">它会（自动化支持）</h3>
+        </header>
+        <div>
+          <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">先测出提示词现在的水平，按你确认的标准自动改写、测试、取舍。</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+</body>
+</html>

@@ -1,0 +1,81 @@
+/* Existing advanced routes only. Keep the 12 Stitch screens and the shared shell independent. */
+#main:is([data-page="annotation"], [data-page="judge"], [data-page="learning"]) .card .card {
+  background: var(--surface-container-low);
+}
+#main:is([data-page="annotation"], [data-page="judge"], [data-page="learning"]) label >
+  :is(select, textarea, input:not([type="checkbox"], [type="radio"])) {
+  display: block;
+  margin-top: 4px;
+}
+#main:is([data-page="annotation"], [data-page="judge"], [data-page="learning"], [data-page="prompts"])
+  :is(label, select, textarea, input) + button {
+  margin-top: 12px;
+}
+
+/* JSON, references and identifiers stay readable when wrapping. Keep the mobile input size. */
+#main:is([data-page="data"], [data-page="rubric"], [data-page="annotation"], [data-page="judge"],
+  [data-page="prompts"], [data-page="runs"], [data-page="usage"])
+  :is(#imp-content, #rubric-json, #blind-id, #jdg-build, #jdg-audit, #sev-build, #sev-audit,
+    #pv-vars, #pv-frozen, #fb-rel, a[href*="/run/"], [data-label="哈希"]) {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+#main[data-page="runs"] a[href*="/run/"] { display: inline-block; max-width: 100%; }
+#main[data-page="data"] .flex:has(#imp-fmt) { align-items: flex-start; }
+#main[data-page="data"] .record-table details > summary,
+#main[data-page="usage"] .record-table details > summary {
+  width: fit-content;
+  max-width: 100%;
+  padding-block: 8px;
+  margin: 0;
+}
+#main[data-page="data"] .record-table details > button { margin-top: 8px; }
+#main[data-page="data"] .ratio-line { row-gap: 8px; }
+#main[data-page="data"] .ratio-item { min-width: 0; }
+#main[data-page="data"] .ratio-item i { flex-shrink: 0; }
+
+/* Separate an editable draft from the irreversible publish operation. */
+#main[data-page="rubric"] .card:has(> #rubric-json) > b { display: block; }
+#main[data-page="rubric"] #rubric-json + div > button + button {
+  background: var(--panel); color: var(--primary); border-color: var(--line);
+}
+#main[data-page="rubric"] #rubric-json + div > button + button:enabled:hover {
+  background: var(--surface-container-low);
+}
+
+/* The calibration thresholds form two related groups, not a long column of full-width numbers. */
+@media (min-width: 1120px) {
+  #main[data-page="judge"] .card:has(> label > #jdg-min-groups) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+  #main[data-page="judge"] .card:has(> label > #jdg-min-groups) > * {
+    grid-column: 1 / -1;
+    min-width: 0;
+    margin-block: 0;
+  }
+  #main[data-page="judge"] .card:has(> label > #jdg-min-groups) > label:has(> input[type="number"]) {
+    grid-column: auto;
+    align-self: end;
+  }
+}
+@media (max-width: 980px) {
+  #main[data-page="prompts"] .record-table td[data-label="假设"],
+  #main[data-page="data"] .record-table td[data-label="输入"],
+  #main[data-page="runs"] .record-table td:has(a[href*="/run/"]),
+  #main[data-page="usage"] .record-table td:has(details) {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 700px) {
+  #main[data-page="data"] .record-table details > summary,
+  #main[data-page="usage"] .record-table details > summary,
+  #main[data-page="runs"] a[href*="/run/"] {
+    padding-block: 12px;
+  }
+  #main[data-page="data"] .record-table .nowrap-actions button {
+    margin-block: 4px;
+    min-width: 48px;
+  }
+}

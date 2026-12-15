@@ -94,7 +94,10 @@ function once(key, fn) {
 function setNav(name) {
   var links = document.querySelectorAll("#nav a");
   for (var i = 0; i < links.length; i++) {
-    links[i].classList.toggle("active", links[i].getAttribute("data-nav") === name);
+    var active = links[i].getAttribute("data-nav") === name;
+    links[i].classList.toggle("active", active);
+    if (active) links[i].setAttribute("aria-current", "page");
+    else links[i].removeAttribute("aria-current");
   }
 }
 
@@ -125,7 +128,7 @@ async function route() {
   stopPoll();
   var hash = location.hash || "#/";
   var seg = hash.slice(2).split("/"); // 去掉 "#/"
-  setNav(seg[0] || "home");
+  setNav(seg[0] === "prompt" ? "home" : seg[0] || "home");
   try {
     if (hash === "#/" || hash === "#") return await viewHome();
     if (seg[0] === "new") return await viewNew();
@@ -141,7 +144,10 @@ async function route() {
       ' <a href="#/">回首页</a></div>';
   }
 }
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", function () {
+  window.scrollTo(0, 0);
+  route();
+});
 // A previous page's receipt should not cover or describe the newly selected task.
 document.getElementById("nav").addEventListener("click", function () {
   clearTimeout(toastTimer);
@@ -189,26 +195,37 @@ async function viewHome() {
 
 /* ---------- 新建优化 ---------- */
 
-function exampleBlocks(n) {
+function exampleBlocks(n, offset) {
   var html = "";
   for (var i = 0; i < n; i++) {
-    html += '<label class="field"><span>例子 ' + (i + 1) + "（真实任务的完整输入）" +
-      '<a href="javascript:void(0)" onclick="removeExample(this)" class="muted small" style="float:right">删除</a></span>' +
-      '<textarea name="ex-in" placeholder="把一条真实任务的输入原样贴到这里"></textarea>' +
-      '<div class="hint">可选：如果有参考答案或核对材料，贴到下面，将来判断时用得上。</div>' +
-      '<textarea name="ex-ref" style="min-height:44px" placeholder="参考材料（可留空）"></textarea></label>';
+    var number = (offset || 0) + i + 1;
+    html += '<div class="example">' +
+      '<label class="field"><span>例子 <span class="example-number">' + number + '</span>（真实任务的完整输入）</span>' +
+      '<textarea name="ex-in" placeholder="把一条真实任务的输入原样贴到这里"></textarea></label>' +
+      '<label class="field"><span class="hint">可选：如果有参考答案或核对材料，贴到下面，将来判断时用得上。</span>' +
+      '<textarea name="ex-ref" placeholder="参考材料（可留空）"></textarea></label>' +
+      '<button class="btn danger" type="button" aria-label="删除例子 ' + number + '" onclick="removeExample(this)">删除</button></div>';
   }
   return html;
 }
 window.removeExample = function (el) {
-  var field = el.closest("label.field");
-  if (field) field.remove();
+  var field = el.closest(".example");
+  if (!field) return;
+  var sibling = field.nextElementSibling || field.previousElementSibling;
+  field.remove();
+  // Only update the captions, never rebuild or reorder the remaining inputs.
+  document.querySelectorAll("#examples .example").forEach(function (item, index) {
+    item.querySelector(".example-number").textContent = index + 1;
+    item.querySelector("button").setAttribute("aria-label", "删除例子 " + (index + 1));
+  });
+  (sibling ? sibling.querySelector("textarea") : document.getElementById("add-example")).focus();
 };
 window.addExample = function () {
   var box = document.getElementById("examples");
   var count = box.querySelectorAll("textarea[name=ex-in]").length;
   if (count >= 8) { toast("探索比较 2—8 个例子就够，多了白花钱。"); return; }
-  box.insertAdjacentHTML("beforeend", exampleBlocks(1));
+  box.insertAdjacentHTML("beforeend", exampleBlocks(1, count));
+  box.lastElementChild.querySelector("textarea").focus();
 };
 
 async function viewNew() {
@@ -226,7 +243,7 @@ async function viewNew() {
     '<div class="hint">如果你的提示词里写了 {输入} 两个花括号占位，系统会把每个例子替换到那个位置；没写也没关系，例子会自动附在提示词后面。</div></label>' +
     '<div class="field-label">贴 2—8 个真实例子（每个例子就是一次真实任务的输入）</div>' +
     '<div id="examples">' + exampleBlocks(3) + "</div>" +
-    '<div class="btn-row"><button class="btn" onclick="addExample()">＋ 再加一个例子</button></div>' +
+    '<div class="btn-row"><button id="add-example" class="btn" onclick="addExample()">＋ 再加一个例子</button></div>' +
     '<div class="btn-row" style="margin-top:20px">' +
     '<button class="btn primary big" onclick="submitNew()">创建并开始：先看看现在的水平</button>' +
     '<span class="muted small">下一步会先给每个例子生成一次输出，让你看清现状。</span></div>' +
@@ -302,7 +319,7 @@ function renderRun(runId, data) {
   } else if (st === "generating_base" || st === "generating_candidate" || st === "stopping") {
     var showingBase = st === "generating_base" || (st === "stopping" && data.base_done < data.cases_total);
     var done = showingBase ? data.base_done : (data.cand_done || 0);
-    body = '<div class="card"><div id="run-progress">' + progressBar(done, data.cases_total) + "</div>" +
+    body = '<div class="card"><div id="run-progress" role="status">' + progressBar(done, data.cases_total) + "</div>" +
       '<p class="muted small">关掉这个页面没关系，后台会继续；回来刷新就能看到。</p>' +
       '<div class="btn-row"><button class="btn" ' + (st === "stopping" ? "disabled " : "") +
       'onclick="stopRun(' + runId + ')">停止新的调用</button>' +
@@ -419,7 +436,7 @@ async function renderRating(runId) {
     html += '<div class="card" data-oid="' + o.id + '">' +
       '<details' + (o.status !== "ok" ? "" : "") + ' open><summary class="field-label">例子 ' + (i + 1) +
       "（点开/收起输入）</summary>" +
-      '<div class="output-box" style="max-height:120px">' + esc(o.input_text) + "</div></details>";
+      '<div class="output-box compact">' + esc(o.input_text) + "</div></details>";
     if (o.status !== "ok") {
       html += '<p class="small" style="color:var(--bad)">这条没生成出来：' + esc(o.error || "未知原因") + "。不影响其他条，先评其他的。</p></div>";
       continue;
@@ -427,7 +444,7 @@ async function renderRating(runId) {
     html += '<div class="field-label mt">AI 的输出：</div><div class="output-box">' + esc(o.content) + "</div>" +
       '<div class="field-label mt">这份能直接用吗？</div><div class="opt-row" data-role="usable">';
     for (var j = 0; j < USABLE.length; j++) {
-      html += '<button class="opt" onclick="pickOpt(this)" data-v="' + USABLE[j][0] + '">' + USABLE[j][1] + "</button>";
+      html += '<button class="opt" aria-pressed="false" onclick="pickOpt(this)" data-v="' + USABLE[j][0] + '">' + USABLE[j][1] + "</button>";
     }
     html += "</div>" +
       '<label class="field mt"><span class="muted small">最要紧的问题（可留空，一句话就够）</span>' +
@@ -441,8 +458,10 @@ async function renderRating(runId) {
 window.pickOpt = function (btn) {
   var row = btn.closest(".opt-row");
   var btns = row.querySelectorAll(".opt");
-  for (var i = 0; i < btns.length; i++) btns[i].classList.remove("sel");
-  btn.classList.add("sel");
+  for (var i = 0; i < btns.length; i++) {
+    btns[i].classList.toggle("sel", btns[i] === btn);
+    btns[i].setAttribute("aria-pressed", String(btns[i] === btn));
+  }
 };
 window.submitRatings = async function (runId) {
   var cards = document.querySelectorAll(".card[data-oid]");
@@ -509,7 +528,7 @@ async function renderCandidate(runId) {
   var v = await api("/api/prompts/" + run.prompt_id + "/versions/" + run.candidate_version_id);
   var note = v.version.note || "";
   $app.innerHTML = "<h1>新版本出来了，先过目</h1>" +
-    '<p class="sub">下面是 AI 改出的新提示词。<b>你可以直接改它</b>，改完再比。蓝框里是它说改了什么，不一定是全部改动，以你看到的为准。</p>' +
+    '<p class="sub">下面是 AI 改出的新提示词。<b>你可以直接改它</b>，改完再比。改动说明可能不完整，请以新提示词为准。</p>' +
     (note ? '<div class="prompt-box" style="margin-bottom:12px">' + esc(note) + "</div>" : "") +
     '<div class="card">' +
     '<label class="field"><span>新提示词（可编辑）</span>' +
@@ -559,13 +578,13 @@ function drawPair() {
   var html = "<h1>比一比：第 " + (c.idx + 1) + " / " + c.pairs.length + " 份</h1>" +
     '<p class="sub">甲、乙两份输出，一份来自原版、一份来自新版，顺序已打乱。分别判断能不能用，再说哪份好。提交后才揭晓，不能改评。</p>' +
     '<div class="card"><details open><summary class="field-label">这轮的输入（点开/收起）</summary>' +
-    '<div class="output-box" style="max-height:110px">' + esc(p.input) + "</div>" +
-    (p.reference ? '<div class="field-label mt">参考材料：</div><div class="output-box" style="max-height:110px">' + esc(p.reference) + "</div>" : "") +
+    '<div class="output-box compact">' + esc(p.input) + "</div>" +
+    (p.reference ? '<div class="field-label mt">参考材料：</div><div class="output-box compact">' + esc(p.reference) + "</div>" : "") +
     "</details></div>" +
     '<div class="compare-grid">' + paneHtml("甲", "a", p.a) + paneHtml("乙", "b", p.b) + "</div>" +
     '<div class="card mt"><div class="field-label">整体哪份更好？</div><div class="opt-row" data-role="pref">';
   for (var j = 0; j < PREF.length; j++) {
-    html += '<button class="opt" onclick="pickOpt(this)" data-v="' + PREF[j][0] + '">' + PREF[j][1] + "</button>";
+    html += '<button class="opt" aria-pressed="false" onclick="pickOpt(this)" data-v="' + PREF[j][0] + '">' + PREF[j][1] + "</button>";
   }
   html += "</div><div class=\"btn-row\"><button class=\"btn primary big\" onclick=\"submitPair()\">提交这份（两边都选完才能提交）</button></div></div>";
   $app.innerHTML = html;
@@ -576,7 +595,7 @@ function paneHtml(title, side, content) {
     '<div class="field-label mt">' + title + " 能直接用吗？</div>" +
     '<div class="opt-row" data-role="rating" data-side="' + side + '">';
   for (var j = 0; j < USABLE.length; j++) {
-    html += '<button class="opt" onclick="pickOpt(this)" data-v="' + USABLE[j][0] + '">' + USABLE[j][1] + "</button>";
+    html += '<button class="opt" aria-pressed="false" onclick="pickOpt(this)" data-v="' + USABLE[j][0] + '">' + USABLE[j][1] + "</button>";
   }
   html += "</div></div>";
   return html;
@@ -650,7 +669,7 @@ async function renderVerdict(runId) {
       if (ids.indexOf(p.case_id) === -1) continue;
       inner += '<details class="mt"><summary>第 ' + (i + 1) + " 份（输入预览：" +
         esc(p.input.slice(0, 24)) + "…）</summary>" +
-        '<div class="output-box mt" style="max-height:90px">' + esc(p.input) + "</div>" +
+        '<div class="output-box mt compact">' + esc(p.input) + "</div>" +
         '<div class="compare-grid mt">' +
         '<div class="pane"><div class="pane-title">甲（' + (p.a_is_candidate ? "新版" : "原版") + "：" +
         usdLabel(p.rating_a) + "）</div><div class=\"output-box\">" + esc(p.a) + "</div></div>" +
@@ -749,7 +768,7 @@ async function viewPrompt(pid) {
 
   // 再优化一轮
   html += "<h2>再优化一轮（探索）</h2>" +
-    '<div class="card"><div class="field-label">以哪个版本为基准？</div><select id="opt-base">';
+    '<div class="card"><label class="field-label" for="opt-base">以哪个版本为基准？</label><select id="opt-base">';
   var defaultBase = p.official_version_id || (d.versions.length ? d.versions[d.versions.length - 1].id : "");
   for (var vi = d.versions.length - 1; vi >= 0; vi--) {
     var vv = d.versions[vi];
@@ -760,7 +779,7 @@ async function viewPrompt(pid) {
   html += "</select><div class=\"field-label mt\">选 2—8 个例子（默认勾了前几个）</div>";
   for (var ci = 0; ci < d.cases.length; ci++) {
     var cc = d.cases[ci];
-    html += '<label class="small" style="display:block;margin:4px 0"><input type="checkbox" class="opt-case" value="' + cc.id + '"' +
+    html += '<label class="small case-option"><input type="checkbox" class="opt-case" value="' + cc.id + '"' +
       (ci < 3 ? " checked" : "") + "> 例子：" + esc(cc.input_text.slice(0, 40)) +
       (cc.input_text.length > 40 ? "…" : "") + "（" + (cc.source === "usage" ? "日常用过的" : "贴入的") + "）</label>";
   }
@@ -779,7 +798,7 @@ async function viewPrompt(pid) {
       var c2 = d.cases[ci2];
       html += '<div class="list-item"><div class="meta"> #' + c2.id + " · " +
         (c2.source === "usage" ? "日常用过的" : "贴入的") + " · " + esc(c2.created_at) + "</div>" +
-        '<div class="output-box" style="max-height:70px">' + esc(c2.input_text) + "</div></div>";
+        '<div class="output-box compact">' + esc(c2.input_text) + "</div></div>";
     }
     html += "</details>";
   }
@@ -806,13 +825,21 @@ async function viewPrompt(pid) {
 window.viewVersion = async function (vid, pid) {
   var v = (await api("/api/prompts/" + pid + "/versions/" + vid)).version;
   var html = "<h1>v" + v.version_no + " " + esc(v.label || "") + "</h1>" +
-    '<p class="sub">' + (v.note ? esc(v.note) + " · " : "") + esc(v.created_at) + ' · <a href="#/prompt/' + pid + '">返回</a></p>' +
+    '<p class="sub">' + (v.note ? esc(v.note) + " · " : "") + esc(v.created_at) + ' · <a class="version-back" href="#/prompt/' + pid + '">返回</a></p>' +
     '<div class="card"><div class="prompt-box">' + esc(v.content) + "</div>" +
     '<div class="btn-row"><button class="btn" onclick="copyText(window._v)">复制全文</button>' +
     '<button class="btn" onclick="editVersion(' + v.id + "," + pid + ')">手动改一版（存为新版本，不动这版）</button></div>' +
     '<div id="ver-edit"></div></div>';
   window._v = v.content;
   $app.innerHTML = html;
+  window.scrollTo(0, 0);
+  // Version detail uses the parent URL: a same-hash link cannot fire hashchange.
+  $app.querySelector(".version-back").addEventListener("click", function (event) {
+    if (this.hash !== location.hash || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    window.scrollTo(0, 0);
+    route();
+  });
 };
 window.editVersion = function (vid, pid) {
   document.getElementById("ver-edit").innerHTML =
@@ -998,9 +1025,9 @@ window.doUse = function () {
         '<div class="output-box">' + esc(r.output) + "</div>" +
         '<div class="btn-row"><button id="copy-use" class="btn">复制结果</button></div>' +
         '<div id="fb-block"><div class="field-label mt">这份结果你怎么用的？</div><div class="opt-row" data-role="fb">' +
-        '<button class="opt" onclick="pickFb(this)" data-v="as_is">直接用了</button>' +
-        '<button class="opt" onclick="pickFb(this)" data-v="edited">改了改</button>' +
-        '<button class="opt" onclick="pickFb(this)" data-v="bad">没用上</button></div>' +
+        '<button class="opt" aria-pressed="false" onclick="pickFb(this)" data-v="as_is">直接用了</button>' +
+        '<button class="opt" aria-pressed="false" onclick="pickFb(this)" data-v="edited">改了改</button>' +
+        '<button class="opt" aria-pressed="false" onclick="pickFb(this)" data-v="bad">没用上</button></div>' +
         '<div id="fb-extra"></div>' +
         '<div class="btn-row"><button class="btn primary" id="submit-feedback">提交反馈</button>' +
         '<label class="small"><input type="checkbox" id="fb-pool" checked> 同时把这条输入存进例子池</label></div></div>';
@@ -1173,18 +1200,19 @@ async function viewSettings() {
     '<p class="sub">只需要配一次。设置保存在本机。测试连接和生成时，会向你配置的模型接口发送必要的请求内容。</p>' +
     '<div class="card"><h2 style="margin-top:0">AI 接口</h2>' +
     '<label class="field"><span>接口地址</span>' +
-    '<input type="text" id="st-base" value="' + esc(s.api_base) + '" placeholder="例如：https://api.openai.com/v1（一般以 /v1 结尾）"></label>' +
+    '<input type="text" id="st-base" value="' + esc(s.api_base) + '" placeholder="https://api.openai.com/v1">' +
+    '<span class="hint">通常以 /v1 结尾。更换接口地址时需重新填写密钥。</span></label>' +
     '<label class="field"><span>API 密钥 ' + (s.api_key ? '<span class="badge official">已保存</span>' : "") + "</span>" +
-    '<input type="password" id="st-key" placeholder="' + (s.api_key ? "已保存。留空表示不修改；换密钥才需要重填。" : "粘贴你的密钥") + '"></label>' +
+    '<input type="password" id="st-key" placeholder="' + (s.api_key ? "留空保留已保存的密钥" : "粘贴你的密钥") + '"></label>' +
     '<label class="field"><span>模型名</span>' +
-    '<input type="text" id="st-model" value="' + esc(s.model) + '" placeholder="例如：gpt-4o-mini 或其他你开通的模型名"></label>' +
+    '<input type="text" id="st-model" value="' + esc(s.model) + '" placeholder="例如：gpt-4o-mini"></label>' +
     '<div class="btn-row"><button class="btn" onclick="testConn()">测试连接</button>' +
-    '<span id="test-result" class="small"></span></div></div>' +
+    '<span id="test-result" class="small" role="status"></span></div></div>' +
     '<div class="card"><h2 style="margin-top:0">花费上限（每轮优化）</h2>' +
     '<div class="field-label">到上限自动停，已完成的部分都保留。</div>' +
     '<div class="opt-row" style="margin-bottom:10px">' +
-    '<button class="opt' + (moneyMode ? "" : " sel") + '" onclick="setCapType(this,\'requests\')">按次数（推荐）</button>' +
-    '<button class="opt' + (moneyMode ? " sel" : "") + '" onclick="setCapType(this,\'money\')">按金额（需先填单价）</button></div>' +
+    '<button aria-pressed="' + !moneyMode + '" class="opt' + (moneyMode ? "" : " sel") + '" onclick="setCapType(this,\'requests\')">按次数（推荐）</button>' +
+    '<button aria-pressed="' + moneyMode + '" class="opt' + (moneyMode ? " sel" : "") + '" onclick="setCapType(this,\'money\')">按金额（需先填单价）</button></div>' +
     '<div id="cap-requests" style="' + (moneyMode ? "display:none" : "") + '">' +
     '<label class="field"><span>每轮优化最多调用几次？</span>' +
     '<input type="number" id="st-cap-r" value="' + esc(s.cap_value) + '" min="3" max="500">' +
@@ -1192,20 +1220,18 @@ async function viewSettings() {
     '<div id="cap-money" style="' + (moneyMode ? "" : "display:none") + '">' +
     '<label class="field"><span>每轮优化最多花多少钱（元）？</span>' +
     '<input type="number" id="st-cap-m" value="' + esc(s.cap_value) + '" min="0.5" step="0.5"></label></div>' +
-    '<div class="kv" style="margin-top:8px"><div class="k">输入单价</div><div>' +
-    '<input type="number" id="st-pi" value="' + esc(s.price_in) + '" step="0.1" placeholder="元 / 百万输入tokens，不知道就留空">' +
-    "</div><div class=\"k\">输出单价</div><div>" +
-    '<input type="number" id="st-po" value="' + esc(s.price_out) + '" step="0.1" placeholder="元 / 百万输出tokens，不知道就留空">' +
+    '<div class="hint">单价单位：元 / 百万 tokens。不知道单价时可留空，按次数设置上限。</div>' +
+    '<div class="kv prices"><label class="k" for="st-pi">输入单价</label><div>' +
+    '<input type="number" id="st-pi" value="' + esc(s.price_in) + '" step="0.1" placeholder="可留空">' +
+    '</div><label class="k" for="st-po">输出单价</label><div>' +
+    '<input type="number" id="st-po" value="' + esc(s.price_out) + '" step="0.1" placeholder="可留空">' +
     "</div></div></div>" +
     '<div class="btn-row"><button class="btn primary big" onclick="saveSettings()">保存设置</button></div>';
   window._capType = s.cap_type;
 }
 window.setCapType = function (btn, t) {
   window._capType = t;
-  var row = btn.closest(".opt-row");
-  var btns = row.querySelectorAll(".opt");
-  for (var i = 0; i < btns.length; i++) btns[i].classList.remove("sel");
-  btn.classList.add("sel");
+  pickOpt(btn);
   document.getElementById("cap-requests").style.display = t === "requests" ? "" : "none";
   document.getElementById("cap-money").style.display = t === "money" ? "" : "none";
 };

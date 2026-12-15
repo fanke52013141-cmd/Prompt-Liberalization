@@ -3,8 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#FFF9ED">
 <title>提示词优化实验室 · 本地版</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="stitch-workflow.css">
+<link rel="stylesheet" href="stitch-details.css">
+<link rel="stylesheet" href="stitch-secondary.css">
 </head>
 <body>
 <div id="app">
@@ -15,11 +19,15 @@
       <details id="nav-more" open>
         <summary>高级与设置</summary>
         <div id="nav-extra"></div>
-        <div class="side-note"><b><span class="ok-dot">●</span> 本地计算 · 隐私零上传</b>
-          所有案例与评测数据均保存在本机数据库，不经过任何云端；只有你主动接入真实模型时才会外发请求。</div>
-        <div class="sidebar-foot">仅绑定 127.0.0.1 · 演示数据均标注 demo<br>Prompt Liberalization v1.2</div>
       </details>
     </nav>
+    <footer class="sidebar-foot">
+      <details class="side-note">
+        <summary><span class="ok-dot" aria-hidden="true"></span>本地计算 · 127.0.0.1</summary>
+        <p>案例与评测记录保存在本机。接入真实模型时，请求会发送到你选择的模型服务。</p>
+      </details>
+      <span>Prompt Liberalization v1.2</span>
+    </footer>
   </aside>
   <main id="main"><div class="empty">正在加载…</div></main>
 </div>
