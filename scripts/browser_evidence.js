@@ -20,8 +20,9 @@ const {chromium} = require('playwright-core');
     }
     await page.getByText('当前轻量入口尚未绑定完整', {exact: false}).waitFor();
     assert.ok(!(await page.locator('#app').innerText()).includes('新版确实更好'));
-    page.once('dialog', dialog => dialog.accept());
     await page.getByRole('button', {name: '自行设为使用版（未验证）', exact: true}).click();
+    const confirmation = page.getByRole('dialog', {name: '自行设为使用版？'});
+    await confirmation.getByRole('button', {name: '设为使用版（未验证）', exact: true}).click();
     await page.waitForURL(`**/#/prompt/${pid}`);
     await page.getByRole('heading', {name: /使用中.*未独立验证/}).waitFor();
     assert.ok(!(await page.locator('#app').innerText()).includes('旧版确实更好'));

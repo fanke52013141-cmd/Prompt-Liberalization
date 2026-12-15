@@ -337,7 +337,8 @@ const TaskInspector = (() => {
 
   function editor(el,p,initial) {
     let data = initial, editing = false, dirty = false, busy = false;
-    const here = ()=>el.isConnected && p.id===state.pid && location.hash===`#/proj/${p.id}/evaluate`;
+    const current = pageGuard();
+    const here = ()=>current() && el.isConnected && p.id===state.pid && location.hash===`#/proj/${p.id}/evaluate`;
     const focus = target=>{
       if (target && el.inert) { requestAnimationFrame(()=>{ if (here()) focus(target); }); return; }
       if (target) {
@@ -374,10 +375,12 @@ const TaskInspector = (() => {
       if (event.target.name==="kind" && row) row.querySelector('[name="tolerance"]').parentElement.hidden = !["integer","number"].includes(event.target.value);
       syncEditor(el,p,data,dirty);
     });
-    async function submit(action) {
+    async function submit(action, opener) {
       const draft = data.draft;
       if (action==="reload") {
-        if (dirty && !await uiConfirm({title:"重新读取任务？",message:"此处尚未保存的修改会丢失。",okText:"重新读取"})) return;
+        if (dirty && !await uiConfirm({tone:"warn", title:"重新读取任务？",message:"此处尚未保存的修改会丢失。",
+          okText:"重新读取", opener, current:here})) return;
+        if (!here()) return;
         data = await read(p.id,"evaluate");
         editing = false;
       } else if (action==="save" || action==="undo") {
@@ -386,14 +389,14 @@ const TaskInspector = (() => {
         data = {...data,draft:saved};
         editing = true;
       } else if (action==="discard") {
-        if (!await uiConfirm({tone:"warn",title:"放弃未确认的草案？",message:"只删除当前草案，不改已冻结的版本和历史运行。",okText:"放弃草案"}) || !here()) return;
+        if (!await uiConfirm({tone:"warn",title:"放弃未确认的草案？", opener, current:here,message:"只删除当前草案，不改已冻结的版本和历史运行。",okText:"放弃草案"}) || !here()) return;
         data = await api("POST",url(p.id)+"/discard",{expected_hash:draft.hash});
         editing = false;
       } else if (action==="freeze") {
         if (dirty || !canFreeze(draft) || el.querySelector("#ins-confirm")?.disabled!==false) return;
         const details = draft.contract.task_type==="content_quality" ? "绑定已发布的内容评价标准。" :
           "将新建并发布专用评价标准，原评价器将失效。";
-        if (!await uiConfirm({title:"确认并冻结这份任务？",okText:"确认冻结",message:
+        if (!await uiConfirm({title:"确认并冻结这份任务？",okText:"确认冻结", opener, current:here, message:
           `${details}\n本轮材料、输出要求、业务规则和预算上限将随新运行固定。最终采用须通过独立验证和人工把关。不会启动运行或调用模型。`}) || !here() || dirty) return;
         await api("POST",url(p.id)+"/confirm",{expected_hash:draft.hash,confirm:true});
         data = await read(p.id,"evaluate");
@@ -435,7 +438,7 @@ const TaskInspector = (() => {
       el.setAttribute("aria-busy","true");
       el.inert = true;
       try {
-        await submit(action);
+        await submit(action, button);
       } catch (error) {
         if (!here()) return;
         const message = el.querySelector("#ins-message");

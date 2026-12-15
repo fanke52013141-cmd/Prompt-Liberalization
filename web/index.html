@@ -3,8 +3,102 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#FFF9ED">
 <title>提示词优化实验室 · 本地版</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="stitch-workflow.css">
+<link rel="stylesheet" href="stitch-details.css">
+<link rel="stylesheet" href="stitch-secondary.css">
+<style id="pl-dialog-styles">
+/* Shared confirmation surfaces: see the local design_system.md palette. */
+html:has(.pl-dialog[open]) { overflow: hidden; }
+body:has(.pl-dialog[open]) { padding-inline-end: var(--pl-dialog-scrollbar, 0px); }
+.pl-dialog {
+  --dialog-gutter: 24px;
+  --dialog-viewport: calc(100dvh - 32px);
+  box-sizing: border-box; width: min(480px, calc(100% - 32px)); max-width: none;
+  max-height: var(--dialog-viewport); margin: auto; padding: 0; overflow: hidden;
+  color: #363225; background: #FFFFFF; border: 1px solid #B8B29F; border-radius: 12px;
+  box-shadow: 0 8px 32px rgb(54 50 37 / 16%);
+  font: 400 14px/22px var(--font-body); font-variant-numeric: tabular-nums;
+}
+.pl-dialog[open] { animation: pl-dialog-enter 220ms cubic-bezier(.2,0,0,1); }
+@keyframes pl-dialog-enter { from { opacity: 0; transform: translateY(8px); } }
+.pl-dialog::backdrop { background: rgb(54 50 37 / 40%); }
+.pl-dialog .modal {
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0; max-height: calc(var(--dialog-viewport) - 2px); margin: 0; padding: 0;
+}
+.pl-dialog .m-head { padding: var(--dialog-gutter) var(--dialog-gutter) 8px; }
+.pl-dialog .m-title {
+  display: flex; align-items: flex-start; gap: 8px; padding: 0; margin: 0;
+  font: 600 18px/26px var(--font-display); color: #363225;
+  overflow-wrap: anywhere; text-wrap: wrap;
+}
+.pl-dialog .m-title::before { content: none; }
+.pl-dialog .m-ico {
+  display: inline-grid; place-items: center; flex: 0 0 24px; height: 24px; border-radius: 50%;
+  background: #F5E393; color: #5E5110; font: 600 14px/20px var(--font-body);
+}
+.pl-dialog[data-tone="warn"] .m-ico { background: #FFDDB9; color: #2B1700; }
+.pl-dialog[data-tone="danger"] .m-ico { background: #FD795A; color: #6E1400; }
+.pl-dialog .m-scroll {
+  padding: 4px var(--dialog-gutter) 16px;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+.pl-dialog .m-body {
+  margin: 0; color: #635F50; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.pl-dialog .m-field { margin-top: 16px; }
+.pl-dialog .m-field label {
+  display: block; margin: 0 0 8px; color: #363225; font: 500 14px/20px var(--font-body);
+}
+.pl-dialog .m-field input {
+  width: 100%; min-height: 44px; margin: 0; padding: 8px 12px;
+  color: #363225; background: #FFFFFF; border: 1px solid #807B6A; border-radius: 8px;
+  font: 400 16px/24px var(--font-body); font-variant-numeric: tabular-nums;
+}
+.pl-dialog .m-field input[aria-invalid="true"] { border-color: #A73B21; }
+.pl-dialog .m-error {
+  margin: 8px 0 0; color: #A73B21; font: 400 13px/20px var(--font-body);
+  overflow-wrap: anywhere;
+}
+.pl-dialog .m-error:empty { margin: 0; }
+.pl-dialog .m-foot {
+  display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: center; gap: 8px;
+  border-top: 1px solid #E9E2CE; background: #FAF3E4; padding: 12px var(--dialog-gutter);
+}
+.pl-dialog .m-foot button {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 44px;
+  min-width: 72px; max-width: 100%; margin: 0; padding: 8px 16px; white-space: normal;
+  overflow-wrap: anywhere; border: 1px solid transparent; border-radius: 8px;
+  font: 600 14px/20px var(--font-body); cursor: pointer; transition: background-color 120ms ease-out;
+}
+.pl-dialog .m-foot [data-act="cancel"] { background: #FFFFFF; color: #6C5F1D; border-color: #807B6A; }
+.pl-dialog .m-foot [data-act="cancel"]:hover { background: #F4EDDD; }
+.pl-dialog .m-foot [data-act="ok"] { background: #F5E393; color: #5E5110; }
+.pl-dialog .m-foot [data-act="ok"]:hover { background: #EDE2BC; }
+.pl-dialog[data-tone="danger"] .m-foot [data-act="ok"] { background: #A73B21; color: #FFF7F6; }
+.pl-dialog[data-tone="danger"] .m-foot [data-act="ok"]:hover { background: #6E1400; }
+.pl-dialog :is(button, input):focus-visible { outline: 2px solid #6C5F1D; outline-offset: 2px; }
+.pl-dialog .m-scroll:focus-visible { outline: 2px solid #6C5F1D; outline-offset: -2px; }
+@media (max-width: 480px), (max-height: 480px) {
+  .pl-dialog { --dialog-gutter: 16px; }
+}
+@media (max-height: 220px) {
+  .pl-dialog { overflow-y: auto; overscroll-behavior: contain; }
+  .pl-dialog .modal { display: block; max-height: none; }
+  .pl-dialog .m-scroll { overflow-y: visible; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pl-dialog[open] { animation: none; }
+  .pl-dialog .m-foot button { transition: none; }
+}
+@media (forced-colors: active) {
+  .pl-dialog, .pl-dialog .m-foot button { border-color: ButtonText; }
+  .pl-dialog :is(button, input, .m-scroll):focus-visible { outline-color: Highlight; }
+}
+</style>
 </head>
 <body>
 <div id="app">
@@ -15,15 +109,178 @@
       <details id="nav-more" open>
         <summary>高级与设置</summary>
         <div id="nav-extra"></div>
-        <div class="side-note"><b><span class="ok-dot">●</span> 本地计算 · 隐私零上传</b>
-          所有案例与评测数据均保存在本机数据库，不经过任何云端；只有你主动接入真实模型时才会外发请求。</div>
-        <div class="sidebar-foot">仅绑定 127.0.0.1 · 演示数据均标注 demo<br>Prompt Liberalization v1.2</div>
       </details>
     </nav>
+    <footer class="sidebar-foot">
+      <details class="side-note">
+        <summary><span class="ok-dot" aria-hidden="true"></span>本地计算 · 127.0.0.1</summary>
+        <p>案例与评测记录保存在本机。接入真实模型时，请求会发送到你选择的模型服务。</p>
+      </details>
+      <span>Prompt Liberalization v1.2</span>
+    </footer>
   </aside>
   <main id="main"><div class="empty">正在加载…</div></main>
 </div>
 <div id="toast" class="hidden" role="status" aria-atomic="true"></div>
+<script id="pl-dialog-core">
+/* Shared by web/index.html and prompt-lab/static/index.html, with byte parity
+   enforced by tests/test_dialog_contract.py. No remote runtime assets. */
+window.PromptDialog = (() => {
+  "use strict";
+  let active = null, navigation = 0;
+  function scope() {
+    const revision = navigation, url = location.href;
+    return () => navigation === revision && location.href === url;
+  }
+  function invalidate() {
+    ++navigation;
+    active?.dismiss();
+  }
+
+  function open(options, field) {
+    const cancelled = field ? null : false;
+    const samePage = scope();
+    const opener = options.opener ?? document.activeElement;
+    const restorable = opener && opener !== document.body && opener !== document.documentElement;
+    const current = () => samePage() && (!options.current || options.current())
+      && (!restorable || opener.isConnected);
+    // A decision pertains to its initiating action, never a queue of obsolete
+    // or concurrent prompts. The user can start a different action after closing it.
+    if (active || !current()) return Promise.resolve(cancelled);
+
+    const dialog = document.createElement("dialog");
+    const tone = ["warn", "danger"].includes(options.tone) ? options.tone : "ask";
+    dialog.className = "pl-dialog modal-overlay";
+    dialog.dataset.tone = tone;
+    dialog.setAttribute("aria-labelledby", "confirm-title");
+    dialog.setAttribute("aria-describedby", "confirm-message");
+    dialog.innerHTML = `
+      <form class="modal" novalidate>
+        <header class="m-head"><h2 class="m-title" id="confirm-title">
+          <span class="m-ico" aria-hidden="true">${tone === "ask" ? "?" : "!"}</span>
+          <span class="m-caption"></span>
+        </h2></header>
+        <div class="m-scroll">
+          <p class="m-body" id="confirm-message"></p>
+          ${field ? `<div class="m-field">
+            <label for="dialog-input"></label>
+            <input id="dialog-input" type="text" aria-describedby="confirm-message" autocomplete="off">
+            <p id="dialog-error" class="m-error" role="alert"></p>
+          </div>` : ""}
+        </div>
+        <footer class="m-foot">
+          <button type="button" data-act="cancel" autofocus></button>
+          <button type="button" data-act="ok"></button>
+        </footer>
+      </form>`;
+    const get = selector => dialog.querySelector(selector);
+    const form = get("form"), content = get(".m-scroll");
+    const cancel = get('[data-act="cancel"]'), ok = get('[data-act="ok"]');
+    const input = get("input"), error = get(".m-error");
+    get(".m-caption").textContent = options.title || "请确认";
+    get(".m-body").textContent = options.message || "";
+    cancel.textContent = options.cancelText || "取消";
+    ok.textContent = options.okText || "确认";
+    if (input) {
+      get(".m-field label").textContent = field.label;
+      input.inputMode = field.inputMode || "text";
+      input.value = field.initialValue ?? "";
+    }
+
+    return new Promise(resolve => {
+      const resize = new ResizeObserver(() => {
+        // Read long text with the keyboard, without adding a Tab stop to short messages.
+        content.tabIndex = content.scrollHeight > content.clientHeight ? 0 : -1;
+      });
+      const finish = (value, restore = true) => {
+        if (active?.dialog !== dialog) return;
+        active = null;
+        resize.disconnect();
+        if (dialog.open) dialog.close();
+        dialog.remove();
+        document.body.style.removeProperty("--pl-dialog-scrollbar");
+        resolve(value);
+        // Costly actions can temporarily disable or inert their trigger; give
+        // the handler's cancellation/finally a chance to unlock it, then restore.
+        if (restore && restorable) requestAnimationFrame(() => {
+          if (!active && current() && document.activeElement === document.body) {
+            opener.focus({preventScroll: true});
+          }
+        });
+      };
+      const dismiss = () => finish(cancelled);
+      active = {dialog, dismiss: () => finish(cancelled, false)};
+      function validate() {
+        const message = field?.validate?.(input.value) || "";
+        if (error) {
+          error.textContent = message;
+          if (message) input.setAttribute("aria-invalid", "true");
+          else input.removeAttribute("aria-invalid");
+          input.setAttribute("aria-describedby", message ? "confirm-message dialog-error" : "confirm-message");
+        }
+        return !message;
+      }
+      if (input) input.addEventListener("input", () => {
+        if (input.hasAttribute("aria-invalid")) validate();
+      });
+      // No implicit form submission (including virtual keyboard actions)
+      // can authorize a charge or a destructive operation.
+      form.addEventListener("submit", event => event.preventDefault());
+      ok.addEventListener("click", () => {
+        if (!current()) { dismiss(); return; }
+        if (!validate()) { input.focus(); return; }
+        finish(input ? input.value : true);
+      });
+      cancel.addEventListener("click", dismiss);
+      dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(); });
+      dialog.addEventListener("close", dismiss);
+      dialog.addEventListener("keydown", event => {
+        // Typing a paid budget limit is not consent. Enter in the field can
+        // show validation, but only activating the named button can proceed.
+        if (input && event.target === input && event.key === "Enter" && !event.isComposing) {
+          event.preventDefault();
+          validate();
+        }
+        if (event.key !== "Tab") return;
+        const stops = [...(content.tabIndex === 0 ? [content] : []), ...(input ? [input] : []), cancel, ok];
+        const first = stops[0], last = stops[stops.length - 1];
+        if (event.shiftKey && event.target === first) { event.preventDefault(); last.focus(); }
+        if (!event.shiftKey && event.target === last) { event.preventDefault(); first.focus(); }
+      });
+      function outside(event) {
+        const rect = dialog.getBoundingClientRect();
+        return event.target === dialog && (event.clientX < rect.left || event.clientX >= rect.right
+          || event.clientY < rect.top || event.clientY >= rect.bottom);
+      }
+      let beganOutside = false;
+      dialog.addEventListener("pointerdown", event => {
+        beganOutside = event.isPrimary && event.button === 0 && outside(event);
+      });
+      dialog.addEventListener("pointercancel", () => { beganOutside = false; });
+      dialog.addEventListener("click", event => {
+        const cancelByBackdrop = beganOutside && outside(event);
+        beganOutside = false;
+        if (cancelByBackdrop) dismiss();
+      });
+      // Keep the underlying layout in place without leaving an undimmed
+      // native scrollbar gutter or shifting the dialog off the viewport center.
+      document.body.style.setProperty("--pl-dialog-scrollbar",
+        Math.max(0, window.innerWidth - document.documentElement.clientWidth) + "px");
+      document.body.append(dialog);
+      try { dialog.showModal(); }
+      catch (_) { finish(cancelled); return; }
+      resize.observe(content);
+      cancel.focus({preventScroll: true});
+    });
+  }
+  window.addEventListener("pagehide", invalidate);
+  return Object.freeze({
+    confirm: options => open(options),
+    input: (options, field) => open(options, field),
+    scope, invalidate,
+  });
+})();
+</script>
 <script src="inspector.js?v=1"></script>
 <script src="app.js"></script>
 </body>

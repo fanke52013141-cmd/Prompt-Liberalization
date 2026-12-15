@@ -1,0 +1,184 @@
+/* Layout of the existing advanced workspaces. Share the Stitch shell and
+   tokens; scope these structures so core screens and their controls stay intact. */
+#main .sec-page-head { align-items: start; }
+#main .sec-page-head h1 { font-size: 36px; line-height: 44px; letter-spacing: -.5px; }
+#main .sec-page-head .sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 8px; }
+#main .sec-project-name { color: var(--ink-2); }
+#main .sec-card { min-width: 0; }
+#main .sec-card > .sec-heading, #main .sec-heading {
+  display: flex; align-items: baseline; gap: 8px; margin: 0;
+  font: 600 18px/26px var(--font-display);
+}
+#main .sec-heading::before {
+  content: ""; align-self: center; flex: none; width: 4px; height: 16px;
+  border-radius: var(--radius-full); background: var(--primary-container);
+}
+#main .sec-card > .sec-heading + :is(.sec-form, .sec-empty, .sec-table) { margin-top: 16px; }
+#main .sec-card-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
+}
+#main .sec-card-head :is(h2, h3, .pill, button) { margin: 0; }
+#main .sec-card .sec-version { font: 700 24px/32px var(--font-display); }
+#main .sec-feature { border-radius: var(--radius-lg); }
+#main .sec-feature > .sec-card-head { margin-block: 16px; }
+
+#main .sec-form, #main .sec-compare {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px;
+  align-items: start; margin-block: 16px;
+}
+#main .sec-form > * { min-inline-size: 0; }
+#main .sec-wide { grid-column: 1 / -1; }
+#main .sec-form.sec-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#main .sec-form.sec-import { grid-template-columns: minmax(152px, 1fr) minmax(0, 3fr); }
+#main .sec-form.sec-inline-actions { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; }
+#main .sec-form.sec-single { grid-template-columns: minmax(0, 1fr) auto; }
+#main .sec-form > :is(.sec-field, div:has(>label)):not([hidden]) {
+  display: flex; flex-direction: column; align-self: stretch;
+}
+#main .sec-form.sec-import > .sec-field { align-self: start; }
+#main .sec-form :is(.sec-field, div:has(>label)) > :is(input, select, textarea) { margin-top: auto; }
+#main .sec-form label { margin: 0 0 4px; overflow-wrap: anywhere; }
+#main .sec-form > label > :is(input:not([type=checkbox],[type=radio]), select, textarea) {
+  display: block; margin-top: 4px;
+}
+#main .sec-form .sec-check { margin: 0; }
+#main :is(.sec-card, .sec-form) textarea { min-height: 112px; }
+#main .sec-card .sec-editor { min-height: 176px; }
+#main .sec-mono, #main .sec-table a[href*="/run/"], #main .sec-table a[href*="/report/"] {
+  font: 400 12px/18px var(--font-mono); font-variant-numeric: tabular-nums;
+}
+#main .sec-card :is(pre, .sec-readable) { white-space: pre-wrap; overflow-wrap: anywhere; }
+#main .sec-card :is(#severity-gold-result, #jdg-feedback):empty { display: none; }
+
+#main .sec-actions, #main .sec-row-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 16px 0;
+}
+#main .sec-actions :is(button, .nav-button), #main .sec-row-actions button,
+#main .sec-inline-actions > button { margin: 0; max-inline-size: 100%; }
+#main .sec-actions button { min-height: 40px; }
+#main .sec-row-actions { margin: 0; }
+#main .sec-row-actions button { padding-inline: 12px; }
+#main .sec-split-actions {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px;
+  max-inline-size: 232px; min-inline-size: 164px;
+}
+#main .sec-split-actions button { width: 100%; max-width: 100%; padding-inline: 8px; margin: 0; font-size: 12px; }
+#main .sec-split-actions button.current {
+  border-color: var(--primary); color: var(--on-primary-container); background: var(--primary-container);
+}
+#main .sec-split-actions button.current:hover { background: var(--secondary-container); }
+
+#main .sec-inset, #main .sec-fold, #main .sec-note {
+  min-inline-size: 0; border: 1px solid var(--line-soft); border-radius: var(--radius-s);
+  background: var(--surface-container-low); padding: 16px; margin: 16px 0 0;
+}
+#main .sec-inset > .sec-form:first-child,
+#main .sec-inset > .sec-form:last-child { margin-block: 0; }
+#main .sec-inset > h3:first-child, #main .sec-compare .sec-inset, #main .sec-compare { margin-top: 0; }
+#main :is(#blind-area, #severity-gold-area):not(:empty) { margin-top: 16px; }
+#main .sec-readable { padding-top: 8px; }
+#main .sec-inset legend {
+  color: var(--ink); font: 600 14px/20px var(--font-body); padding: 0 8px;
+}
+#main .sec-inset pre { margin-bottom: 0; }
+#main .sec-note { padding: 8px 12px; color: var(--ink-2); }
+#main .sec-fold { padding-block: 0; }
+#main .sec-fold[open] { padding-bottom: 16px; }
+#main .sec-fold summary, #main .sec-tiny-fold summary,
+#main .sec-card :is(#jdg-recheck-parent, details:has(> .grid2 #ex-max-calls)) > summary {
+  min-block-size: 36px; padding-block: 8px; margin: 0; color: var(--primary);
+}
+#main .sec-tiny-fold > :is(input, button, .sec-meta) { margin-top: 8px; }
+#main :is(.sec-audit, .sec-experiment) details > summary { color: var(--primary); }
+#main .sec-fold :is(h3, pre, .sec-compare) { margin-block: 8px; }
+#main .sec-fold .sec-compare > section { min-inline-size: 0; }
+
+#main .sec-empty { padding: 24px 16px; margin-top: 16px; }
+#main .sec-empty > p { margin: 8px 0 0; }
+#main .sec-empty > a { margin: 16px 0 0; }
+#main .sec-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-block: 16px; }
+#main .sec-stats div {
+  border: 1px solid var(--line-soft); border-radius: var(--radius-s); padding: 8px 12px;
+  background: var(--surface-container-low);
+}
+#main .sec-stats dt, #main .sec-meta dt { color: var(--muted); font-size: 12px; }
+#main .sec-stats dd { margin: 4px 0 0; font: 700 18px/26px var(--font-display); font-variant-numeric: tabular-nums; }
+#main .sec-stats small, #main .sec-meta small { font: 400 12px/16px var(--font-body); color: var(--muted); }
+#main .sec-meta { display: grid; gap: 8px; margin: 8px 0 0; }
+#main .sec-meta > div { display: grid; grid-template-columns: minmax(56px, max-content) minmax(0, 1fr); gap: 8px; }
+#main .sec-meta dd { min-inline-size: 0; margin: 0; }
+#main .sec-meta small { display: block; }
+#main .sec-index {
+  display: inline-block; flex: none; padding: 4px 8px; border-radius: var(--radius-full);
+  color: var(--on-secondary-container); background: var(--secondary-container);
+  font: 400 12px/16px var(--font-mono);
+}
+#main .sec-gloss { gap: 16px; }
+#main .sec-gloss-card { margin: 0; }
+#main .sec-gloss-card dl { margin: 16px 0 0; }
+#main .sec-gloss-card dt { color: var(--primary); font-size: 12px; font-weight: 600; }
+#main .sec-gloss-card dd { margin: 4px 0 0; }
+#main .sec-gloss-card dd + dt { margin-top: 12px; }
+
+#main .sec-table { margin-top: 16px; }
+#main .sec-table th:first-child { border-start-start-radius: var(--radius-s); }
+#main .sec-table th:last-child { border-start-end-radius: var(--radius-s); }
+#main .sec-table td { vertical-align: middle; }
+#main .sec-table td:has(details[open]) { vertical-align: top; }
+#main .sec-table td .pill { margin-inline-end: 0; }
+#main .sec-table td:has(details) { min-width: min(144px, 100%); }
+#main .sec-table td .sec-meta dd { word-break: normal; overflow-wrap: anywhere; }
+#main .sec-prompt-table :is(th, td) { padding-inline: 8px; }
+#main .sec-case-table :is(th, td) { padding-inline: 8px; }
+#main .sec-table td[data-label="时间"], #main .sec-table td[data-label="记录时间"] { font-variant-numeric: tabular-nums; }
+@media (min-width: 981px) {
+  #main .sec-case-table td:has(.sec-split-actions) { width: 208px; }
+  #main .sec-prompt-table td[data-label="名称"],
+  #main .sec-prompt-table td[data-label="假设"] { min-inline-size: 100px; }
+}
+@media (max-width: 1050px) {
+  #main .sec-form.sec-inline-actions:not(.sec-single) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #main .sec-inline-actions:not(.sec-single) > button { grid-column: 1 / -1; justify-self: start; }
+}
+@media (max-width: 980px) {
+  #main .sec-table td:has(details) { min-width: 0; }
+  #main .sec-table :is(.sec-wrap-cell, td[data-label="输入"], td:has(a[href*="/run/"])) { grid-column: 1 / -1; }
+  #main .sec-table td { padding-inline: 0; }
+}
+@media (max-width: 700px) {
+  #main .sec-page-head h1 { font-size: 28px; line-height: 36px; letter-spacing: -.25px; }
+  #main .sec-form.sec-inline-actions, #main .sec-form.sec-inline-actions:not(.sec-single),
+  #main .sec-form.sec-three, #main .sec-form.sec-import { grid-template-columns: minmax(0, 1fr); }
+  #main .sec-inline-actions > button,
+  #main .sec-inline-actions:not(.sec-single) > button { width: 100%; justify-self: stretch; }
+  #main .sec-compare, #main .sec-form, #main .sec-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #main .sec-form:not(.sec-inline-actions):not(.sec-three):not(.sec-import), #main .sec-compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #main .sec-meta > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  #main .sec-actions > :is(button, a.nav-button) { min-height: 44px; }
+  #main .sec-card-head > button { min-height: 44px; }
+  #main .sec-split-actions { min-inline-size: 0; max-inline-size: none; }
+  #main .sec-tiny-fold > summary, #main .sec-fold > summary,
+  #main .sec-card :is(#jdg-recheck-parent, details:has(> .grid2 #ex-max-calls)) > summary {
+    min-height: 44px;
+  }
+  #main .sec-table a[href*="/run/"], #main .sec-table a[href*="/report/"] {
+    display: inline-flex; align-items: center; min-height: 44px;
+  }
+}
+@media (max-width: 360px) {
+  #main .sec-heading { text-wrap: balance; }
+  #main .sec-actions > :is(button, a.nav-button) { width: 100%; }
+}
+#main .sec-card #jdg-recheck-parent input[type="number"] { display: block; margin-top: 4px; }
+@media (max-width: 360px) {
+  #main .sec-card #jdg-recheck-parent .grid3 { padding-inline: 4px; }
+}
+@media (min-width: 1181px) {
+  #main .sec-case-table td:has(.sec-split-actions) { width: 244px; }
+  #main .sec-split-actions {
+    grid-template-columns: repeat(2, minmax(40px, 1fr)) minmax(68px, 1.5fr) minmax(56px, 1.25fr);
+    min-inline-size: 228px; max-inline-size: 264px;
+  }
+}
