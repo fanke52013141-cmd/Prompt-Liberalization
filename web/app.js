@@ -72,49 +72,8 @@ function cleanNote(t) {
     .trim();
 }
 
-/* ---------------- 统一模态框：替代原生 confirm（全站一致的确认体验） ---------------- */
-function uiConfirm(opt) {
-  return new Promise(resolve => {
-    const tone = opt.tone || "ask";
-    const ico = { ask: "?", warn: "!", danger: "!" }[tone];
-    const opener = document.activeElement;
-    const wrap = document.createElement("dialog");
-    wrap.className = "modal-overlay";
-    wrap.setAttribute("aria-labelledby", "confirm-title");
-    wrap.setAttribute("aria-describedby", "confirm-message");
-    wrap.innerHTML = `
-      <div class="modal">
-        <div class="m-title" id="confirm-title"><span class="m-ico ${tone}" aria-hidden="true">${ico}</span>${esc(opt.title || "请确认")}</div>
-        <div class="m-body" id="confirm-message">${esc(opt.message || "")}</div>
-        <div class="m-foot">
-          <button class="grey" data-act="cancel" autofocus>${esc(opt.cancelText || "取消")}</button>
-          <button class="${tone === "danger" ? "danger" : ""}" data-act="ok">${esc(opt.okText || "确定")}</button>
-        </div>
-      </div>`;
-    const cancel = wrap.querySelector('[data-act="cancel"]');
-    const confirm = wrap.querySelector('[data-act="ok"]');
-    const done = value => {
-      if (!wrap.open) return;
-      wrap.close();
-      wrap.remove();
-      if (opener?.isConnected) opener.focus({preventScroll: true});
-      resolve(value);
-    };
-    wrap.addEventListener("cancel", e => { e.preventDefault(); done(false); });
-    // showModal makes the page inert. Keep Tab within the two choices too.
-    wrap.addEventListener("keydown", e => {
-      if (e.key !== "Tab") return;
-      if (e.shiftKey && e.target === cancel) { e.preventDefault(); confirm.focus(); }
-      else if (!e.shiftKey && e.target === confirm) { e.preventDefault(); cancel.focus(); }
-    });
-    wrap.addEventListener("click", e => {
-      if (e.target === wrap || e.target === cancel) done(false);
-      else if (e.target === confirm) done(true);
-    });
-    document.body.appendChild(wrap);
-    wrap.showModal();
-  });
-}
+/* Main and standalone views open the same modal component. */
+function uiConfirm(options) { return PromptDialog.confirm(options); }
 
 /* ---------------- 术语：页面内虚线词悬停即解释 + 名词解释页 ---------------- */
 const GLOSSARY = [
@@ -141,17 +100,29 @@ function term(k) {
   const d = GLOSSARY.find(g => g[0] === k);
   return `<span class="term" title="${esc(d ? d[1] : k)}">${esc(k)}</span>`;
 }
+function secondaryHeading(title) { return `<h2 class="sec-heading">${esc(title)}</h2>`; }
+function secondaryEmpty(title, note) {
+  return `<div class="empty sec-empty"><b>${esc(title)}</b>${note ? `<p>${esc(note)}</p>` : ""}</div>`;
+}
+function secondaryTable(label, headers, body, classes = "") {
+  return `<table class="sec-table ${classes}" aria-label="${esc(label)}">
+    <thead><tr>${headers.map(title => `<th scope="col">${esc(title)}</th>`).join("")}</tr></thead>
+    <tbody>${body}</tbody></table>`;
+}
+function secondaryField(id, title, control) {
+  return `<div class="sec-field"><label for="${esc(id)}">${esc(title)}</label>${control}</div>`;
+}
 function pageGlossary() {
-  setMain(`<h1>名词解释</h1>
-  <p class="sub">每个词两句话：它是什么，为什么需要。页面里的<span class="term" title="像这样：鼠标放上来就能看到解释。">虚线词</span>悬停即可看解释。</p>
-  <div class="gloss-grid">`
+  setMain(`<header class="project-head sec-page-head"><div class="project-caption"><h1>名词解释</h1>
+    <p class="sub">页面里的<span class="term" title="像这样：鼠标放上来就能看到解释。">虚线词</span>可悬停查看；这里汇总每个词的含义和用途。</p></div>
+    <a href="#/projects">← 返回项目列表</a></header>
+    <div class="gloss-grid sec-gloss">`
     + GLOSSARY.map(([k, what, why], idx) => `
-    <div class="card gloss-card">
-      <div class="gloss-no">${String(idx + 1).padStart(2, "0")}</div>
-      <b>${esc(k)}</b>
-      <div class="gloss-block what"><span>【是什么】</span>${esc(what)}</div>
-      <div class="gloss-block why"><span>【为什么需要】</span>${esc(why)}</div>
-    </div>`).join("") + `</div>`);
+    <section class="card sec-card sec-gloss-card">
+      <div class="sec-card-head">${secondaryHeading(k)}
+        <span class="sec-index" aria-hidden="true">${String(idx + 1).padStart(2, "0")}</span></div>
+      <dl><dt>是什么</dt><dd>${esc(what)}</dd><dt>为什么需要</dt><dd>${esc(why)}</dd></dl>
+    </section>`).join("") + `</div>`);
 }
 
 /* ---------------- 导航 ---------------- */
@@ -162,6 +133,8 @@ const ADV_PAGES = [
   ["usage", "使用与反馈"],
 ];
 // Keep the six workflow links available. Only secondary links fold on small screens.
+// Advanced pages keep their route identity visible even when the project rail folds.
+const ADV_TITLES = Object.fromEntries([...ADV_PAGES, ["learning", "验收复盘"], ["settings", "模型设置"]]);
 const narrowNav = matchMedia("(max-width: 700px)");
 function syncNavWidth() {
   document.getElementById("nav-more").open = !narrowNav.matches;
@@ -212,6 +185,7 @@ function renderNav() {
 // the actual navigation, not just the destination URL.
 let routeRevision = 0;
 async function route() {
+  PromptDialog.invalidate();
   const revision = ++routeRevision;
   const h = location.hash || "#/projects";
   const current = () => revision === routeRevision && (location.hash || "#/projects") === h;
@@ -483,18 +457,22 @@ async function createProject() {
   } catch (e) { if (current()) toast(errText(e), true); }
 }
 function openProject(id) { location.hash = `#/proj/${id}/home`; }
+const pendingDeletes = new Set();
 async function deleteProject(id) {
   const current = pageGuard();
   const p = (state.projects || []).find(x => x.id === id);
-  const okDel = await uiConfirm({ title: "删除项目", tone: "danger", okText: "彻底删除",
-    message: `确定删除项目「${p ? p.name : id}」？\n\n项目下的案例、运行、报告将一并删除，不可恢复。` });
-  if (!okDel || !current()) return;
+  if (pendingDeletes.has(id)) return;
+  pendingDeletes.add(id);
   try {
+    const okDel = await uiConfirm({ title: "删除项目", tone: "danger", okText: "彻底删除", current,
+      message: `确定删除项目「${p ? p.name : id}」？\n\n项目下的案例、运行、报告将一并删除，不可恢复。` });
+    if (!okDel || !current()) return;
     await api("DELETE", `/projects/${id}`);
     if (!current()) return;
     toast("项目已删除");
     route();
   } catch (e) { if (current()) toast(errText(e), true); }
+  finally { pendingDeletes.delete(id); }
 }
 async function archive(id) {
   const current = pageGuard();
@@ -528,14 +506,15 @@ async function pageProject(page) {
   const decision = page === "decide";
   const step = ["baseline", "optimize", "verify"].includes(page)
     ? FLOW_STEPS.find(s => s.page === page)?.name : "";
+  const secondaryTitle = Object.hasOwn(ADV_TITLES, page) ? ADV_TITLES[page] : "";
   const badge = decision ? p.name : step || p.contract.label || p.task_type;
-  const head = `<header class="project-head">
-      <div class="project-caption"><h1>${decision ? "决定是否使用新版" : esc(p.name)}</h1>
-        <p class="sub">${pill(badge, "brand")}
+  const head = `<header class="project-head${secondaryTitle ? " sec-page-head" : ""}">
+      <div class="project-caption"><h1>${esc(secondaryTitle || (decision ? "决定是否使用新版" : p.name))}</h1>
+        <p class="sub">${secondaryTitle ? `<span class="sec-project-name">${esc(p.name)}</span>` : ""}${pill(badge, "brand")}
         ${p.status === "archived" ? pill("已归档", "warn") : ""}
         ${!decision && !step ? esc(p.contract.evaluation_unit || "") : ""}</p>
       </div>
-      ${decision ? `<a class="small" href="#/proj/${esc(p.id)}/home">← 返回项目主页</a>`
+      ${decision || secondaryTitle ? `<a class="small" href="#/proj/${esc(p.id)}/home">← 返回项目主页</a>`
         : `<a class="small" href="#/projects">← 返回项目列表</a>`}
     </header>`
     + (isSeededDemo(p)
@@ -574,10 +553,6 @@ function stepBar(progress, pid) {
     const status = st.done ? `aria-label="${esc(s.name)}（已完成）"` : (cls === "cur" ? 'aria-current="step"' : "");
     return `<a class="step ${cls}" href="#/proj/${pid}/${s.page}" title="${esc(st.why || "")}" ${status}><span class="mark" aria-hidden="true">${mark}</span>${esc(s.name)}</a>`;
   }).join(`<span class="arrow" aria-hidden="true">→</span>`) + `</nav>`;
-}
-/* 三段式引导：这一步解决什么 / 你要提供什么 / 做完之后（§1.2 每步说明目的与结果） */
-function advIntro(text) {
-  return `<div class="card intro"><div class="intro-row"><span class="intro-k">这一页做什么</span><span>${text}</span></div></div>`;
 }
 /* ---------------- 项目主页（§4.2） ---------------- */
 PAGES.home = async (p) => {
@@ -730,34 +705,55 @@ async function createBaselinePrompt() {
   } catch (e) { toast(errText(e), true); }
 }
 async function importPreview() {
+  const current = pageGuard(), pid = state.pid;
+  const preview = document.getElementById("imp-preview");
+  const token = Symbol("import preview");
   const fmt = document.getElementById("imp-fmt").value;
   const content = document.getElementById("imp-content").value;
-  const b = await api("POST", `/projects/${state.pid}/imports/preview`, { fmt, content });
-  window._lastBatch = b;
-  document.getElementById("imp-preview").classList.remove("hidden");
-  document.getElementById("imp-preview").textContent =
-    `批次 ${b.id}\n总行数 ${b.total}，有效 ${b.valid}，错误 ${b.errors.length}\n` +
-    (b.errors.map(e => `第${e.line}行 ${e.case_id || ""}：${(e.reasons || [e.reason]).join("；")}`).join("\n") || "无错误行");
-  document.getElementById("imp-result").innerHTML =
-    b.valid > 0 ? pill(`预览成功：有效 ${b.valid} 条，可提交`, "ok") : pill("无有效行", "bad");
+  preview.requestToken = token;
+  // A pending preview must not leave the previous batch eligible for submission.
+  window._lastBatch = null;
+  try {
+    const b = await api("POST", `/projects/${pid}/imports/preview`, { fmt, content });
+    if (!current() || !preview.isConnected || preview.requestToken !== token) return;
+    window._lastBatch = {data:b, pid, current};
+    preview.classList.remove("hidden");
+    preview.textContent =
+      `批次 ${b.id}\n总行数 ${b.total}，有效 ${b.valid}，错误 ${b.errors.length}\n` +
+      (b.errors.map(e => `第${e.line}行 ${e.case_id || ""}：${(e.reasons || [e.reason]).join("；")}`).join("\n") || "无错误行");
+    document.getElementById("imp-result").innerHTML =
+      b.valid > 0 ? pill(`预览成功：有效 ${b.valid} 条，可提交`, "ok") : pill("无有效行", "bad");
+  } catch (e) {
+    if (current() && preview.isConnected && preview.requestToken === token) toast(errText(e), true);
+  }
 }
+const pendingImports = new Set();
 async function importCommit() {
-  const b = window._lastBatch;
-  if (!b) { toast("请先点击“预览校验”，确认无误后再提交", true); return; }
+  const batch = window._lastBatch;
+  if (!batch || batch.pid !== state.pid || !batch.current()) {
+    toast("请先点击“预览校验”，确认无误后再提交", true); return;
+  }
+  const {data:b, pid, current} = batch;
+  const live = () => current() && window._lastBatch === batch;
   if (b.valid === 0) {
     toast("没有可导入的有效行：请看下方预览里逐行标出的问题（常见原因：字段名与项目定义的输入字段不一致），修正后重新预览", true);
     return;
   }
-  if (b.errors.length) {
-    const okPart = await uiConfirm({ title: "部分行存在问题", tone: "warn",
-      okText: `只导入 ${b.valid} 条有效行`,
-      message: `本批有 ${b.errors.length} 行存在问题，将被跳过（不会静默丢弃，明细见预览）。\n确定只导入 ${b.valid} 条有效行？` });
-    if (!okPart) return;
-  }
-  const r = await api("POST",
-    `/projects/${state.pid}/imports/${b.id}/commit`, { exclude_case_ids: [] });
-  toast(`导入完成：本批有效 ${r.valid} 条已进入案例库`);
-  route();
+  if (pendingImports.has(b.id)) return;
+  pendingImports.add(b.id);
+  try {
+    if (b.errors.length) {
+      const okPart = await uiConfirm({ title: "部分行存在问题", tone: "warn", current:live,
+        okText: `只导入 ${b.valid} 条有效行`,
+        message: `本批有 ${b.errors.length} 行存在问题，将被跳过（不会静默丢弃，明细见预览）。\n确定只导入 ${b.valid} 条有效行？` });
+      if (!okPart || !live()) return;
+    }
+    const r = await api("POST", `/projects/${pid}/imports/${b.id}/commit`, { exclude_case_ids: [] });
+    if (!live()) return;
+    toast(`导入完成：本批有效 ${r.valid} 条已进入案例库`);
+    route();
+  } catch (e) { if (live()) toast(errText(e), true); }
+  finally { pendingImports.delete(b.id); }
 }
 function sourceLabel(items) {
   const names = [...new Set(items.filter(it=>it.source_assured).map(it=>it.source_group_id))];
@@ -772,12 +768,16 @@ function sourceChoices(items) {
     `<label><input type="checkbox" class="exam-source" value="${esc(JSON.stringify(group.map(item=>item.id)))}">${esc(sourceLabel(group))}（${group.length} 份，抽验 1 份）</label>`
   ).join("") || "<p>没有未消费的封存来源，请补充新来源并冻结。</p>";
 }
+const pendingFreezes = new Set();
 async function freezeManifest() {
+  const pid = state.pid, current = pageGuard(), opener = document.activeElement;
+  if (pendingFreezes.has(pid)) return;
+  pendingFreezes.add(pid);
   try {
-    const pid = state.pid;
     // Use the same connected components as exam binding, not the first page
     // of case IDs. Existing manual assignments must never be overwritten.
     const listing = await api("GET", `/projects/${pid}/group-plan`);
+    if (!current()) return;
     const groups = Object.values(Object.groupBy(listing.items, it=>it.effective_group));
     if (!groups.length) return toast("请先导入并核对来源。已经用过的考题不能重复使用。", true);
     const plan = {dev: [], select: [], sealed_test: []}, pending = [];
@@ -796,16 +796,17 @@ async function freezeManifest() {
     if (Object.values(plan).some(value=>value.length)) {
       const summary = [["dev","练习"],["select","比较"],["sealed_test","封存"]].filter(([key])=>plan[key].length)
         .map(([key,label])=>`${label} ${plan[key].length} 组：${plan[key].map(sourceLabel).join("、")}`);
-      const okGo = await uiConfirm({title:"锁定案例分组", tone:"ask", okText:"采用建议并锁定",
+      const okGo = await uiConfirm({title:"锁定案例分组", tone:"ask", okText:"采用建议并锁定", current, opener,
         message:["只为未分配的材料设置用途，同源或规范化后重复的输入整组处理。",...summary,
           "来源未核对、未明确声明为真实的材料不能作为正式业务证据。封存后不能改组，是否继续？"].join("\n\n")});
-      if (!okGo || state.pid !== pid) return;
+      if (!okGo || !current()) return;
       for (const [split, batches] of Object.entries(plan)) {
         const ids = batches.flat().filter(it=>it.split === "unassigned").map(it=>it.id);
         if (ids.length) await api("POST", `/projects/${pid}/split`, {case_ids:ids, split});
       }
     }
     const r = await api("POST", `/projects/${pid}/manifests/freeze`, { seed: 20260927 });
+    if (!current()) return;
     if (!r.sealed_test_items) {
       toast("已锁定，但没有案例被划为考题——最后的独立验证将无法进行。" +
         "建议在「案例与数据」把部分组改为封存测试后重新确认。", true);
@@ -813,7 +814,8 @@ async function freezeManifest() {
       toast(`已锁定：练习案例按分组冻结，考题 ${r.sealed_test_items} 条已封存（优化期间系统接触不到）`);
     }
     route();
-  } catch (e) { toast(errText(e), true); }
+  } catch (e) { if (current()) toast(errText(e), true); }
+  finally { pendingFreezes.delete(pid); }
 }
 
 /* ---------------- 第二步：确认怎么评（§6） ---------------- */
@@ -1046,7 +1048,7 @@ PAGES.evaluate = async (p) => {
     </div>
     <div style="margin-top:8px"><button onclick="addFeedback()">添加专家意见</button>
     <details class="small muted" style="margin-top:6px"><summary>批量导入已有专家评价（JSONL）</summary>
-      <textarea id="fb-import" placeholder='{"case_id":"c001","problem":"...","expected":"...","severity":"severe","tags":["..."],"remark":"..."}'></textarea>
+      <textarea id="fb-import" aria-label="批量导入已有专家评价（JSONL）" placeholder='{"case_id":"c001","problem":"...","expected":"...","severity":"severe","tags":["..."],"remark":"..."}'></textarea>
       <button class="grey" onclick="importFeedback()">导入</button></details></div>
     ${fbs.feedback.length ? `<table><tr><th>问题</th><th>期望</th><th>程度</th><th>状态</th><th>标签</th><th>备注</th><th></th></tr>${fbRows}</table>`
       : `<p class="muted small">尚无专家意见。可在上方添加，或运行原始测评后由系统按评价标准诊断。</p>`}
@@ -1563,7 +1565,7 @@ function runOutcome(r) {
     return "原版测评完成，未执行改写";
   return runStopLabel(r.stop_reason);
 }
-async function renderRunList(p) {
+async function renderRunList(p, advanced = false) {
   const runs = await api("GET", `/projects/${p.id}/runs`);
   const rows = runs.runs.map(r => {
     const strategy = (r.snapshot?.optimization || {}).strategy;
@@ -1576,6 +1578,14 @@ async function renderRunList(p) {
     <td class="small">${kept} 保留 / ${(r.candidates || []).length} 候选</td>
     <td class="small">${esc(fmtTime(r.created_at))}</td></tr>`;
   }).join("");
+  if (advanced) return `<section class="card sec-card">
+    <div class="sec-card-head">${secondaryHeading("历次运行")}${pill(`共 ${runs.runs.length} 条`)}</div>
+    <p class="muted small">离开页面不取消运行。每次运行有独立地址，可以刷新后继续查看。</p>
+    ${rows ? secondaryTable("历次运行", ["运行", "类型", "状态", "停止原因", "候选", "时间"], rows)
+      : `<div class="empty sec-empty"><b>还没有运行过</b>
+        <p>先做原始测评，找到原版问题，再启动自动优化。</p>
+        <a href="#/proj/${esc(p.id)}/baseline" role="button" class="nav-button grey">去做原始测评</a>
+      </div>`}</section>`;
   return `<div class="card"><b>历次优化</b>
     <p class="muted small">离开页面不取消运行；每次运行有独立地址，刷新后仍是对应运行（§12）。</p>
     ${runs.runs.length
@@ -1584,7 +1594,7 @@ async function renderRunList(p) {
          建议顺序：先去<a href="#/proj/${p.id}/baseline">原始测评</a>看看现状差在哪，再回来启动自动优化。<br>
          <a href="#/proj/${p.id}/baseline" role="button" class="nav-button grey" style="margin-top:8px">去做原始测评</a></div>`}</div>`;
 }
-PAGES.runs = async (p) => renderRunList(p);
+PAGES.runs = async (p) => renderRunList(p, true);
 
 /* ---------------- 运行详情（独立可恢复路由 §8.4/§12） ---------------- */
 let _pollTimer = null;
@@ -2653,7 +2663,6 @@ async function increaseExamBudget(rid, revision) {
 
 /* ---------------- 高级功能：案例与数据 ---------------- */
 PAGES.data = async (p) => {
-  advIntro("这里管理优化用的原始材料：导入案例、按来源分组、把案例分成练习（开发）与考题（封存测试）。改动集合后需重新冻结才会生效。")
   const items = await api("GET", `/projects/${p.id}/items?size=100`);
   const mans = await api("GET", `/projects/${p.id}/manifests`);
   const dsvs = await api("GET", `/projects/${p.id}/dataset_versions`);
@@ -2661,61 +2670,55 @@ PAGES.data = async (p) => {
   const splitCls = { dev: "ok", select: "brand", sealed_test: "bad", unassigned: "" };
   const rows = items.items.map(it => `
     <tr>
-      <td class="small">${esc(it.case_id)}</td>
-      <td class="small">${esc(sourceLabel([it]))}
-        ${it.sealed ? "" : `<details><summary>核对来源</summary>
-          <input id="source-${it.id}" data-case="${esc(it.case_id)}" aria-label="来源编号" value="${esc(it.source_assured ? it.source_group_id : '')}">
-          <button class="grey" onclick="saveSource('${it.id}')">确认来源</button></details>`}</td>
+      <td class="sec-mono">${esc(it.case_id)}</td>
+      <td>${esc(sourceLabel([it]))}
+        ${it.sealed ? "" : `<details class="sec-tiny-fold"><summary>核对来源</summary>
+          <input id="source-${it.id}" data-case="${esc(it.case_id)}" aria-label="案例 ${esc(it.case_id)} 的来源编号" value="${esc(it.source_assured ? it.source_group_id : '')}">
+          <button class="ghost" onclick="saveSource('${it.id}')">确认来源</button></details>`}</td>
       <td><span class="pill dot ${splitCls[it.split] || ""}">${esc(splitName[it.split] || it.split)}</span></td>
-      <td class="small">${esc(Object.entries(it.runtime_input).map(([k, v]) => `${k}=${v}`).join("｜").slice(0, 80))}</td>
-      <td class="nowrap-actions">
-        ${it.sealed ? "已封存" : ["dev", "select", "sealed_test", "unassigned"].map(sp =>
-          `<button class="grey ${it.split === sp ? "current" : ""}"
-            onclick="setSplit('${it.id}','${sp}')">${splitName[sp]}</button>`).join("")}
-      </td>
+      <td>${esc(Object.entries(it.runtime_input).map(([k, v]) => `${k}=${v}`).join("｜").slice(0, 80))}</td>
+      <td>${it.sealed ? "已封存" : `<div class="sec-split-actions" role="group" aria-label="分配案例 ${esc(it.case_id)}">
+        ${Object.entries(splitName).map(([sp, label]) =>
+          `<button class="grey ${it.split === sp ? "current" : ""}" aria-pressed="${it.split === sp}"
+            onclick="setSplit('${it.id}','${sp}')">${label}</button>`).join("")}</div>`}</td>
     </tr>`).join("");
+  const counts = {};
+  for (const item of items.items) counts[item.split] = (counts[item.split] || 0) + 1;
+  const stats = Object.entries(splitName).filter(([key]) => counts[key]).map(([key, label]) =>
+    `<div><dt>${label}</dt><dd>${counts[key]} <small>条 · ${Math.round(counts[key] / items.items.length * 100)}%</small></dd></div>`).join("");
   return `
-  ${advIntro("这里管理优化用的原始材料：导入案例、按来源分组、把案例分成练习（开发）与考题（封存测试）。改动集合后需重新冻结才会生效。")}
-  <div class="card">
-    <b>导入案例（JSONL / CSV）</b>
-    <p class="muted small">同一业务事件请使用相同的 source_group_id；origin 填 real 或 synthetic。未填写来源的材料暂合并为一组，未明确声明真实来源的材料不可正式采纳。请在冻结前核对。</p>
-    <div class="flex">
-      <div style="flex:0 0 140px"><label>格式</label>
+  <section class="card sec-card">
+    ${secondaryHeading("导入案例")}
+    <p class="muted small">同一业务事件用同一 <code>source_group_id</code>。<code>origin</code> 填 real 或 synthetic；未填来源暂合并为一组，未声明真实来源的材料不可正式采纳。请在冻结前核对。</p>
+    <div class="sec-form sec-import">
+      <div class="sec-field"><label for="imp-fmt">格式</label>
         <select id="imp-fmt"><option value="jsonl">JSONL</option><option value="csv">CSV（runtime:前缀）</option></select></div>
-      <div style="flex:3"><label>内容</label>
-        <textarea id="imp-content" placeholder='{"case_id":"c001","source_group_id":"event-1","origin":"real","runtime_input":{...},"evaluation_only":{...}}'></textarea></div>
+      <div class="sec-field"><label for="imp-content">内容</label>
+        <textarea id="imp-content" class="sec-mono" spellcheck="false" placeholder='{"case_id":"c001","source_group_id":"event-1","origin":"real","runtime_input":{...},"evaluation_only":{...}}'></textarea></div>
     </div>
-    <div style="margin-top:8px">
+    <div class="sec-actions">
       <button onclick="importPreview()">预览校验</button>
       <button class="ghost" onclick="importCommit()">提交导入</button>
-      <span id="imp-result"></span>
+      <span id="imp-result" role="status"></span>
     </div>
-    <pre id="imp-preview" class="hidden"></pre>
-  </div>
-  <div class="card">
-    <b>案例表</b> ${pill(`共 ${items.total} 条`, "")}
-    <table><tr><th>案例ID</th><th>来源组</th><th>集合</th><th>输入</th><th>分配</th></tr>${rows}</table>
-  </div>
-  <div class="card">
-    <b>分组切分冻结</b>
-    ${(() => {
-      const cnt = { dev: 0, select: 0, sealed_test: 0, unassigned: 0 };
-      for (const it of items.items) cnt[it.split] = (cnt[it.split] || 0) + 1;
-      const total = items.items.length || 1;
-      const seg = [["dev", "开发集", "var(--ok)"], ["select", "选择集", "var(--brand)"],
-        ["sealed_test", "封存考题", "var(--bad)"], ["unassigned", "未分配", "var(--faint)"]];
-      return `<div class="ratio-line">当前配比：` + seg.map(([k, label, color]) =>
-        cnt[k] ? `<span class="ratio-item"><i style="background:${color}"></i>${label}
-          ${Math.round(cnt[k] / total * 100)}%（${cnt[k]}条）</span>` : "").join("") + `</div>`;
-    })()}
-    <p class="muted small" style="margin-top:6px">严谨性保障：冻结后集合标识将固化并写入数据快照，
-    防止优化过程中产生数据泄漏与过拟合；考题仅在最終验收时使用。</p>
-    <button onclick="freezeManifest()">冻结切分清单</button>
-    <div class="small muted">已有清单：${mans.manifests.map(m =>
-      `${esc(m.id)}（种子${m.seed}，${esc(m.state)}）`).join("；") || "暂无"}</div>
-    <div class="small muted">数据版本：${dsvs.versions.map(v =>
-      `v${v.version_no}`).join("，") || "暂无"}（每次导入/冻结都会形成可追溯的版本）</div>
-  </div>`;
+    <pre id="imp-preview" class="hidden" tabindex="0" aria-label="导入预览与校验结果"></pre>
+  </section>
+  <section class="card sec-card">
+    <div class="sec-card-head">${secondaryHeading("案例与分组")}${pill(`共 ${items.total} 条`)}</div>
+    ${rows ? secondaryTable("案例与分组", ["案例ID", "来源组", "集合", "输入", "分配"], rows, "sec-case-table")
+      : secondaryEmpty("还没有案例", "先在上方导入案例，再核对来源与用途。")}
+  </section>
+  <section class="card sec-card">
+    ${secondaryHeading("冻结切分清单")}
+    <p class="muted small">冻结后，集合写入数据快照；后续改动需重新冻结。封存考题只在最终验收时使用。</p>
+    ${stats ? `<dl class="sec-stats" aria-label="当前列表中的案例配比">${stats}</dl>`
+      : '<p class="sec-note">暂无案例配比。</p>'}
+    <dl class="sec-meta"><div><dt>已有清单</dt><dd>${mans.manifests.map(m =>
+      `${esc(m.id)}（种子${m.seed}，${esc(m.state)}）`).join("；") || "暂无"}</dd></div>
+      <div><dt>数据版本</dt><dd>${dsvs.versions.map(v => `v${v.version_no}`).join("，") || "暂无"}
+      <small>导入或冻结会保留版本供追溯。</small></dd></div></dl>
+    <div class="sec-actions"><button onclick="freezeManifest()">冻结切分清单</button></div>
+  </section>`;
 };
 async function saveSource(itemId) {
   const input = document.getElementById(`source-${itemId}`);
@@ -2732,28 +2735,29 @@ async function setSplit(itemId, split) {
 
 /* ---------------- 高级功能：评价标准 ---------------- */
 PAGES.rubric = async (p) => {
-  advIntro("这里定义“怎样算好”。已发布版本不可修改，改动会生成新版本；标准变化会使已校准的评价器过期。")
   const rs = await api("GET", `/projects/${p.id}/rubrics`);
   const rows = rs.rubrics.map(r => `
-    <tr><td>v${r.version_no}</td><td>${pill(r.status, r.status === "published" ? "ok" : "warn")}</td>
-    <td class="small">${r.schema.dimensions.map(d => esc(d.name)).join("、")}</td>
-    <td class="small">${esc(r.hash.slice(0, 12))}</td>
-    <td>${r.status === "draft" ? `<button onclick="publishRubric('${r.id}')">发布</button>` : ""}
-    <button class="grey" onclick='editRubric(${JSON.stringify(JSON.stringify(r.schema))})'>载入为新草稿</button></td></tr>`).join("");
+    <tr><td class="sec-mono">v${r.version_no}</td><td>${pill(({published:"已发布",draft:"草稿"})[r.status] || r.status, r.status === "published" ? "ok" : "warn")}</td>
+    <td>${r.schema.dimensions.map(d => esc(d.name)).join("、")}</td>
+    <td class="sec-mono">${esc(r.hash.slice(0, 12))}</td>
+    <td><div class="sec-row-actions">${r.status === "draft" ? `<button onclick="publishRubric('${r.id}')">发布</button>` : ""}
+    <button class="ghost" onclick='editRubric(${esc(JSON.stringify(JSON.stringify(r.schema)))})'>载入为新草稿</button></div></td></tr>`).join("");
   return `
-  ${advIntro("这里定义“怎样算好”。已发布版本不可修改，改动会生成新版本；标准变化会使已校准的评价器过期。")}
-  <div class="card"><b>评价标准</b>
-    <p class="muted small">每个维度都要写全 0—3 分的含义（锚点）才能发布；标准一旦发布不可覆盖，修改会产生新版本，并使已校准的评价器过期。</p>
-    <table><tr><th>版本</th><th>状态</th><th>维度</th><th>哈希</th><th>操作</th></tr>${rows}</table>
-  </div>
-  <div class="card">
-    <b>草稿编辑</b>
-    <button class="ghost" onclick="newRubricDraft()">从任务契约新建草稿</button>
-    <label>标准 JSON（dimensions[].name/anchors{0,1,2,3}）</label>
-    <textarea id="rubric-json" style="min-height:220px"></textarea>
-    <div style="margin-top:8px"><button onclick="saveRubric()">保存草稿</button>
-    <button onclick="saveRubric(true)">保存并发布</button></div>
-  </div>`;
+  <section class="card sec-card">
+    <div class="sec-card-head">${secondaryHeading("评价标准版本")}${pill(`共 ${rs.rubrics.length} 个`)}</div>
+    <p class="muted small">已发布的版本不可覆盖；发布新版会让旧评价器需要重新校准。</p>
+    ${rows ? secondaryTable("评价标准版本", ["版本", "状态", "维度", "哈希", "操作"], rows)
+      : secondaryEmpty("还没有评价标准", "从任务契约新建草稿，为每个维度定义 0–3 分锚点。")}
+  </section>
+  <section class="card sec-card">
+    <div class="sec-card-head">${secondaryHeading("草稿编辑")}
+      <button class="ghost" onclick="newRubricDraft()">从任务契约新建草稿</button></div>
+    <p class="muted small" id="rubric-help">每个维度都要写全 0–3 分的含义（锚点）才能发布。</p>
+    <div class="sec-field"><label for="rubric-json">标准 JSON（dimensions[].name/anchors{0,1,2,3}）</label>
+      <textarea id="rubric-json" class="sec-mono sec-editor" spellcheck="false" aria-describedby="rubric-help"></textarea></div>
+    <div class="sec-actions"><button onclick="saveRubric()">保存草稿</button>
+      <button class="ghost" onclick="saveRubric(true)">保存并发布</button></div>
+  </section>`;
 };
 async function newRubricDraft() {
   const r = await api("POST", `/projects/${state.pid}/rubrics`);
@@ -2790,7 +2794,6 @@ async function publishRubric(rid) {
 
 /* ---------------- 高级功能：人工标注 ---------------- */
 PAGES.annotation = async (p) => {
-  advIntro("这里做人工盲评：两份输出匿名对比，支持判“相当 / 都不可用 / 无法判断”，用于校准评价或复核争议。")
   const outs = await api("GET", `/projects/${p.id}/outputs?limit=200`);
   const rubrics=await api('GET',`/projects/${p.id}/rubrics`);
   const golds=await api('GET',`/projects/${p.id}/annotations?gold_only=true`);
@@ -2798,32 +2801,45 @@ PAGES.annotation = async (p) => {
     `<option value="${o.id}">${o.id.slice(0, 14)}…（运行 ${esc((o.run_id || "").slice(0, 14))}，状态 ${esc(o.status)}）</option>`).join("");
   const adjudicationOptions=golds.annotations.filter(a=>a.source==='human_severity' && !a.superseded && a.payload?.severity_gold)
     .map(a=>`<option value="${esc(a.id)}">${esc(a.id.slice(0,18))}…（${esc(a.payload.severity_gold.reviewer)}，${esc(a.gold_status)}）</option>`).join('');
+  const outputChoices = opts || '<option value="">暂无可用输出</option>';
+  const rubricChoices = rubrics.rubrics.filter(r=>r.status==='published')
+    .map(r=>`<option value="${esc(r.id)}">v${r.version_no}</option>`).join('');
   return `
-  ${advIntro("这里做人工盲评：两份输出匿名对比，支持判“相当 / 都不可用 / 无法判断”，用于校准评价或复核争议。")}
-  <div class="card"><b>创建匿名 A/B 对比</b>
-    <p class="muted small">盲评视图不返回版本ID、名称、时间或评分，避免先入为主；除选择优胜方外，也可以判“相当 / 两边都不可用 / 无法判断”。</p>
-    <div class="flex">
-      <div><label>左侧输出</label><select id="pair-left">${opts}</select></div>
-      <div><label>右侧输出</label><select id="pair-right">${opts}</select></div>
-      <div style="flex:0"><button onclick="createPair()">创建对比</button></div>
+  <section class="card sec-card">
+    ${secondaryHeading("创建匿名 A/B 对比")}
+    <p class="muted small">两份输出隐藏版本身份、时间与分数。可选 A 更好、B 更好、相当、都不可用或无法判断。</p>
+    <div class="sec-form sec-inline-actions">
+      ${secondaryField("pair-left", "左侧输出", `<select id="pair-left">${outputChoices}</select>`)}
+      ${secondaryField("pair-right", "右侧输出", `<select id="pair-right">${outputChoices}</select>`)}
+      <button onclick="createPair()">创建对比</button>
     </div>
-  </div>
-  <div class="card"><b>盲评工作台</b>
-    <div class="flex"><div style="flex:0 0 260px"><label>对比 public_id</label>
-      <input id="blind-id" placeholder="pair_xxxxxxxx"></div>
-      <div style="flex:0"><button class="ghost" onclick="loadBlind()">载入盲评</button></div></div>
+  </section>
+  <section class="card sec-card">
+    ${secondaryHeading("盲评工作台")}
+    <div class="sec-form sec-inline-actions sec-single">
+      ${secondaryField("blind-id", "对比 public_id", '<input id="blind-id" class="sec-mono" placeholder="pair_xxxxxxxx" spellcheck="false">')}
+      <button class="ghost" onclick="loadBlind()">载入盲评</button>
+    </div>
     <div id="blind-area"></div>
-  </div>
-  <div class="card"><b>人工严重错误金标</b>
-    <p>请逐规则核对完整任务。正例须引用原文；不能判断时保留unknown。未完成考试的盲评输出不能用于此处。</p>
-    <label>输出<select id="severity-gold-output" onchange="invalidateSeverityGold()">${opts}</select></label>
-    <label>已发布标准<select id="severity-gold-rubric" onchange="invalidateSeverityGold()">${rubrics.rubrics.filter(r=>r.status==='published').map(r=>`<option value="${esc(r.id)}">v${r.version_no}</option>`).join('')}</select></label>
-    <button onclick="loadSeverityGold()">加载完整金标上下文</button>
-    <div class="card mt"><b>仲裁已确认的金标</b><p class="small muted">由不同审核人复核并生成新记录；原标注保留但不能继续用于新审计。</p>
-      <label>待仲裁金标<select id="severity-adjudication-target">${adjudicationOptions || '<option value="">没有可仲裁金标</option>'}</select></label>
-      <button id="severity-adjudicate-load" onclick="loadSeverityGoldForAdjudication()" ${adjudicationOptions?'':'disabled'}>载入金标并仲裁</button></div>
+  </section>
+  <section class="card sec-card">
+    ${secondaryHeading("人工严重错误金标")}
+    <p class="muted small">逐规则核对完整任务。正例需引用原文，无法判断时保留未知。不能使用未完成考试的盲评输出。</p>
+    <div class="sec-form sec-inline-actions">
+      ${secondaryField("severity-gold-output", "输出", `<select id="severity-gold-output" onchange="invalidateSeverityGold()">${outputChoices}</select>`)}
+      ${secondaryField("severity-gold-rubric", "已发布标准", `<select id="severity-gold-rubric" onchange="invalidateSeverityGold()">${rubricChoices || '<option value="">暂无已发布标准</option>'}</select>`)}
+      <button onclick="loadSeverityGold()">加载完整金标上下文</button>
+    </div>
+    <div class="sec-inset">
+      <h3>仲裁已确认的金标</h3>
+      <p class="muted small">由另一审核人复核并生成新记录；原标注保留，不再用于新审计。</p>
+      <div class="sec-form sec-single sec-inline-actions">
+        ${secondaryField("severity-adjudication-target", "待仲裁金标", `<select id="severity-adjudication-target">${adjudicationOptions || '<option value="">没有可仲裁金标</option>'}</select>`)}
+        <button class="ghost" id="severity-adjudicate-load" onclick="loadSeverityGoldForAdjudication()" ${adjudicationOptions?'':'disabled'}>载入金标并仲裁</button>
+      </div>
+    </div>
     <div id="severity-gold-area"></div>
-  </div>`;
+  </section>`;
 };
 let severityGoldContext=null;
 let severityGoldLoadRevision=0;
@@ -2871,19 +2887,30 @@ function renderSeverityGoldForm(ctx,previous) {
   const area=document.getElementById('severity-gold-area');
   const initialLabels=previous?.labels || {};
   const initialEvidence=previous?.evidence || [];
-  area.innerHTML=`<label>任务输入与参考<pre>${esc(JSON.stringify(ctx.task,null,2))}</pre></label>
-    <label>原始输出<pre>${esc(ctx.text)}</pre></label>
+  area.innerHTML=`<div class="sec-compare">
+      <section class="sec-inset"><h3>任务输入与参考</h3><pre tabindex="0">${esc(JSON.stringify(ctx.task,null,2))}</pre></section>
+      <section class="sec-inset"><h3>原始输出</h3><pre tabindex="0">${esc(ctx.text)}</pre></section>
+    </div>
     ${Object.entries(ctx.rules).map(([id,description],index)=>{
       const value=initialLabels[id]===true?'true':initialLabels[id]===false?'false':'unknown';
       const ev=initialEvidence.find(item=>item.rule_id===id);
-      return `<div class="card"><b>${esc(description)}</b>
-        <select id="severity-label-${index}"><option value="unknown" ${value==='unknown'?'selected':''}>无法判断</option><option value="false" ${value==='false'?'selected':''}>未违反</option><option value="true" ${value==='true'?'selected':''}>违反</option></select>
-        <label>违规原文引用<input id="severity-quote-${index}" value="${esc(ev?.quote || '')}"></label>
-        <label>引用开始位置（Unicode码点，重复原文时必填）<input id="severity-start-${index}" type="number" min="0" step="1" value="${ev?.start ?? ''}"></label></div>`;
+      return `<fieldset class="sec-inset"><legend>${esc(description)}</legend>
+        <div class="sec-form">
+          <div class="sec-field"><label for="severity-label-${index}">判定</label>
+            <select id="severity-label-${index}"><option value="unknown" ${value==='unknown'?'selected':''}>无法判断</option><option value="false" ${value==='false'?'selected':''}>未违反</option><option value="true" ${value==='true'?'selected':''}>违反</option></select></div>
+          <div class="sec-field"><label for="severity-start-${index}">引用开始位置（Unicode码点，重复原文时必填）</label>
+            <input id="severity-start-${index}" type="number" min="0" step="1" value="${ev?.start ?? ''}"></div>
+          <div class="sec-field sec-wide"><label for="severity-quote-${index}">违规原文引用</label>
+            <input id="severity-quote-${index}" value="${esc(ev?.quote || '')}"></div>
+        </div></fieldset>`;
     }).join('')}
-    <label>仲裁人 / 审核人<input id="severity-gold-reviewer"></label><label>仲裁理由<input id="severity-gold-reason"></label>
-    <label><input id="severity-gold-confirm" type="checkbox">已人工核对输入、参考及完整输出</label>
-    <button onclick="submitSeverityGold(this)">${previous?'保存新的仲裁记录':'保存不可覆盖的人工严重金标'}</button><pre id="severity-gold-result"></pre>`;
+    <div class="sec-form">
+      ${secondaryField("severity-gold-reviewer", "仲裁人 / 审核人", '<input id="severity-gold-reviewer" autocomplete="name">')}
+      ${secondaryField("severity-gold-reason", "仲裁理由", '<input id="severity-gold-reason">')}
+      <label class="sec-check sec-wide"><input id="severity-gold-confirm" type="checkbox">已人工核对输入、参考及完整输出</label>
+    </div>
+    <div class="sec-actions"><button onclick="submitSeverityGold(this)">${previous?'保存新的仲裁记录':'保存不可覆盖的人工严重金标'}</button></div>
+    <pre id="severity-gold-result" role="status"></pre>`;
 }
 async function submitSeverityGold(button) {
   button.disabled=true;
@@ -2946,18 +2973,20 @@ async function loadBlind() {
   if (!pid) { toast("请输入 public_id", true); return; }
   const b = await api("GET", `/pairs/${pid}/blind`);
   document.getElementById("blind-area").innerHTML = `
-    <div class="grid2" style="margin-top:10px">
-      <div><b>输出 A</b><div class="out-text">${esc(b.left.text)}</div></div>
-      <div><b>输出 B</b><div class="out-text">${esc(b.right.text)}</div></div>
+    <div class="sec-compare">
+      <section class="sec-inset"><h3>输出 A</h3><div class="sec-readable">${esc(b.left.text)}</div></section>
+      <section class="sec-inset"><h3>输出 B</h3><div class="sec-readable">${esc(b.right.text)}</div></section>
     </div>
-    <label>偏好</label>
-    <select id="blind-pref">
-      <option value="A">A 更好</option><option value="B">B 更好</option><option value="tie">相当</option>
-      <option value="both_unusable">两边都不可用</option><option value="unknown">无法判断</option>
-    </select>
-    <label>理由（简短）</label><input id="blind-reason">
-    <div style="margin-top:8px"><button onclick="submitBlind('${pid}')">提交标注</button>
-    <button class="grey" onclick="revealPair('${pid}')">提交后揭示真实版本</button></div>`;
+    <div class="sec-form">
+      <div class="sec-field"><label for="blind-pref">偏好</label>
+        <select id="blind-pref">
+          <option value="A">A 更好</option><option value="B">B 更好</option><option value="tie">相当</option>
+          <option value="both_unusable">两边都不可用</option><option value="unknown">无法判断</option>
+        </select></div>
+      ${secondaryField("blind-reason", "理由（简短）", '<input id="blind-reason">')}
+    </div>
+    <div class="sec-actions"><button onclick="submitBlind('${pid}')">提交标注</button>
+      <button class="ghost" onclick="revealPair('${pid}')">提交后揭示真实版本</button></div>`;
 }
 async function submitBlind(pid) {
   const payload = { preference: document.getElementById("blind-pref").value,
@@ -2972,7 +3001,6 @@ async function revealPair(pid) {
 
 /* ---------------- 高级功能：评价器校准 ---------------- */
 PAGES.judge = async (p) => {
-  advIntro("评价器按已发布的标准自动打分。校准用于检验它与人工判断的一致程度；构建与审计必须使用不同来源的案例。")
   const [rs, js, conns] = await Promise.all([
     api("GET", `/projects/${p.id}/rubrics`), api("GET", `/projects/${p.id}/judges`),
     api("GET", "/settings/connections")]);
@@ -2991,68 +3019,102 @@ PAGES.judge = async (p) => {
       j.status === "stale" ? "bad" : "warn")}</td>
     <td class="small">构建 ${j.build_refs.length} / 审计 ${j.audit_refs.length}</td>
     <td class="small">${j.metrics && j.metrics.audit ? `审计n=${j.metrics.audit.n}` : "未校准"}${TaskInspector.recheckResult(j)}</td></tr>`).join("");
+  const numberField = (id, title, attrs) => secondaryField(id, title, `<input id="${id}" type="number" ${attrs}>`);
+  const rubricChoices = rubOpts || '<option value="">暂无已发布标准</option>';
+  const connectionChoices = connOpts || '<option value="">暂无可用连接</option>';
+  const judgeChoices = judgeOpts || '<option value="">尚未创建评价器</option>';
   return `
-  ${advIntro("评价器按已发布的标准自动打分。校准用于检验它与人工判断的一致程度；构建与审计必须使用不同来源的案例。")}
-  <div class="card"><b>创建评价器</b>
-    <div class="flex">
-      <div><label>评价标准（已发布）</label><select id="jdg-rubric">${rubOpts}</select></div>
-      <div><label>评价模型连接</label><select id="jdg-conn">${connOpts}</select></div>
-      <div style="flex:0"><button onclick="createJudge()">创建</button></div>
+  <section class="card sec-card">
+    ${secondaryHeading("创建评价器")}
+    <p class="small muted">按已发布标准自动评分。准入门槛随创建冻结；未设置的门槛不能取得准入。</p>
+    <div class="sec-form">
+      ${secondaryField("jdg-rubric", "评价标准（已发布）", `<select id="jdg-rubric">${rubricChoices}</select>`)}
+      ${secondaryField("jdg-conn", "评价模型连接", `<select id="jdg-conn">${connectionChoices}</select>`)}
     </div>
-  </div>
-  <div class="card"><b>创建时冻结的准入门槛</b>
-    <p class="small">请按业务要求填写，未设置的门槛不能取得准入。样本数量与可靠性要求须由业务确定。</p>
-    <label>评分审计最少来源数<input id="jdg-min-groups" type="number" min="5" step="1"></label>
-    <label>评分完全一致率下限（0–1）<input id="jdg-exact" type="number" min="0" max="1" step="any"></label>
-    <label>评分弃权率上限（0–1）<input id="jdg-abstain" type="number" min="0" max="1" step="any"></label>
-    ${TaskInspector.recheckInfo()}
-    <label>每条严重规则最少正例来源<input id="sev-positive" type="number" min="1" step="1"></label>
-    <label>每条严重规则最少负例来源<input id="sev-negative" type="number" min="1" step="1"></label>
-    <label>严重检测召回率置信下界要求（0–1）<input id="sev-recall" type="number" min="0" max="1" step="any"></label>
-    <label>严重检测误报率置信上界要求（0–1）<input id="sev-false-positive" type="number" min="0" max="1" step="any"></label>
-    <label>严重检测unknown比例上限（0–1）<input id="sev-unknown" type="number" min="0" max="1" step="any"></label>
-    <label>严重审计置信水平（大于0.5、小于1）<input id="sev-confidence" type="number" min="0.500001" max="0.999999" step="any"></label>
-    <label><input id="sev-simultaneous" type="checkbox">同时保护所有严重规则的统计置信度</label>
-  </div>
-  <div class="card" id="jdg-out-card"><b>校准（构建集与审计集必须来自不同来源）</b>
-    <label>本次校准的评价器<select id="jdg-selected" onchange="document.getElementById(\'jdg-feedback\').replaceChildren()">${judgeOpts}</select></label>
-    <label>构建集输出ID（每行一个，需人工核验gold）</label><textarea id="jdg-build" placeholder="out_..."></textarea>
-    <label>审计集输出ID（独立来源，每行一个）</label><textarea id="jdg-audit"></textarea>
-    <div style="margin-top:8px"><button onclick="calibrateJudge(this)">运行校准</button></div>
-    <div id="jdg-feedback" aria-live="polite"></div>
-  </div>
-  <div class="card"><b>评价器列表</b>
-    <table><tr><th>版本</th><th>状态</th><th>规模</th><th>指标</th></tr>${rows}</table>
-  </div>
-  <div class="card"><b>严重错误检测审计任务</b>
-    <label>评价器<select id="sev-judge">${judgeOpts}</select></label>
-    <label>构建集人工严重金标ID（每行一个）<textarea id="sev-build"></textarea></label>
-    <label>独立审计人工严重金标ID（每行一个，来源不能与构建集重叠）<textarea id="sev-audit"></textarea></label>
-    <label>预算单位<select id="sev-budget-mode"><option value="token">token</option><option value="money">金额（需已核实单价）</option></select></label>
-    <label>总额度<input id="sev-total-limit"></label><label>审计额度<input id="sev-search-limit"></label>
-    <button onclick="createSeverityAudit(this)">绑定审计任务（不调用模型）</button>
-    <p class="small">统计通过后还须核验原始证据和评分准入，再由具名审核人激活。停止不能撤回已发送请求，未知费用会继续保留。</p>
-    ${audits.length ? auditCards.join('') : '<p>暂无已绑定任务。</p>'}
-  </div>`;
+    <fieldset class="sec-inset">
+      <legend>评分一致性门槛</legend>
+      <div class="sec-form sec-three">
+        ${numberField("jdg-min-groups", "评分审计最少来源数", 'min="5" step="1"')}
+        ${numberField("jdg-exact", "评分完全一致率下限（0–1）", 'min="0" max="1" step="any"')}
+        ${numberField("jdg-abstain", "评分弃权率上限（0–1）", 'min="0" max="1" step="any"')}
+      </div>
+      ${TaskInspector.recheckInfo()}
+    </fieldset>
+    <fieldset class="sec-inset">
+      <legend>严重错误检测门槛</legend>
+      <div class="sec-form sec-three">
+        ${numberField("sev-positive", "每条严重规则最少正例来源", 'min="1" step="1"')}
+        ${numberField("sev-negative", "每条严重规则最少负例来源", 'min="1" step="1"')}
+        ${numberField("sev-recall", "严重检测召回率置信下界要求（0–1）", 'min="0" max="1" step="any"')}
+        ${numberField("sev-false-positive", "严重检测误报率置信上界要求（0–1）", 'min="0" max="1" step="any"')}
+        ${numberField("sev-unknown", "严重检测 unknown 比例上限（0–1）", 'min="0" max="1" step="any"')}
+        ${numberField("sev-confidence", "严重审计置信水平（大于 0.5、小于 1）", 'min="0.500001" max="0.999999" step="any"')}
+        <label class="sec-check sec-wide"><input id="sev-simultaneous" type="checkbox">同时保护所有严重规则的统计置信度</label>
+      </div>
+    </fieldset>
+    <div class="sec-actions"><button onclick="createJudge()">创建</button>
+      <span class="muted small">请按业务要求确定样本数量和可靠性。</span></div>
+  </section>
+  <section class="card sec-card" id="jdg-out-card">
+    ${secondaryHeading("运行评分校准")}
+    <p class="muted small">构建集与审计集必须使用不同来源的案例。</p>
+    <div class="sec-form">
+      <div class="sec-field sec-wide"><label for="jdg-selected">本次校准的评价器</label>
+        <select id="jdg-selected" onchange="document.getElementById('jdg-feedback').replaceChildren()">${judgeChoices}</select></div>
+      ${secondaryField("jdg-build", "构建集输出ID（每行一个，需人工核验gold）",
+        '<textarea id="jdg-build" class="sec-mono" spellcheck="false" placeholder="out_..."></textarea>')}
+      ${secondaryField("jdg-audit", "审计集输出ID（独立来源，每行一个）",
+        '<textarea id="jdg-audit" class="sec-mono" spellcheck="false"></textarea>')}
+    </div>
+    <div class="sec-actions"><button onclick="calibrateJudge(this)">运行校准</button></div>
+    <div id="jdg-feedback" class="sec-inset" aria-live="polite"></div>
+  </section>
+  <section class="card sec-card">
+    <div class="sec-card-head">${secondaryHeading("评价器列表")}${pill(`共 ${js.judges.length} 个`)}</div>
+    ${rows ? secondaryTable("评价器列表", ["版本", "状态", "规模", "指标"], rows)
+      : secondaryEmpty("尚无评价器", "创建后可执行评分校准和严重错误审计。")}
+  </section>
+  <section class="card sec-card">
+    ${secondaryHeading("严重错误检测审计任务")}
+    <div class="sec-form">
+      <div class="sec-field sec-wide"><label for="sev-judge">评价器</label><select id="sev-judge">${judgeChoices}</select></div>
+      ${secondaryField("sev-build", "构建集人工严重金标ID（每行一个）",
+        '<textarea id="sev-build" class="sec-mono" spellcheck="false"></textarea>')}
+      ${secondaryField("sev-audit", "独立审计人工严重金标ID（每行一个，来源不能与构建集重叠）",
+        '<textarea id="sev-audit" class="sec-mono" spellcheck="false"></textarea>')}
+    </div>
+    <fieldset class="sec-inset"><legend>审计预算</legend><div class="sec-form sec-three">
+      ${secondaryField("sev-budget-mode", "预算单位", '<select id="sev-budget-mode"><option value="token">token</option><option value="money">金额（需已核实单价）</option></select>')}
+      ${secondaryField("sev-total-limit", "总额度", '<input id="sev-total-limit">')}
+      ${secondaryField("sev-search-limit", "审计额度", '<input id="sev-search-limit">')}
+    </div></fieldset>
+    <div class="sec-actions"><button onclick="createSeverityAudit(this)">绑定审计任务（不调用模型）</button></div>
+    <p class="sec-note small">统计通过后仍需核验原始证据和评分准入，再由具名审核人激活。停止不能撤回已发送请求，未知费用继续保留。</p>
+    ${audits.length ? auditCards.join('') : secondaryEmpty("暂无已绑定任务", "")}
+  </section>`;
 };
 
 function severityAuditCard(task) {
   const aid = task.id, budget = task.budget;
   const resumable = ['bound', 'paused_budget', 'paused_interrupted'].includes(task.state);
   const labels = {bound:'待执行',running:'执行中',paused_budget:'预算暂停',paused_interrupted:'中断暂停',completed:'已完成',cancelled:'已停止'};
-  return `<section class="card" id="severity-${esc(aid)}" data-revision="${task.revision}" data-acceptance-limit="${esc(budget.acceptance_limit)}">
-    <b>${esc(labels[task.state] || task.state)}</b> · 构建 ${task.build_count} / 独立审计 ${task.audit_count} / 规则 ${task.rule_count}
-    <p class="small">任务 ${esc(aid)} · ${esc(task.error)}</p>
-    <p>预算单位：${esc(budget.mode === 'money' ? Object.values(budget.prices)[0]?.currency || '金额' : 'token')}；已发生 ${esc(budget.spent.search)}；费用保留 ${esc(budget.reserved.search)}</p>
-    <label>总额度<input data-field="total_limit" value="${esc(budget.total_limit)}" ${task.state !== 'paused_budget' ? 'disabled' : ''}></label>
-    <label>审计额度<input data-field="search_limit" value="${esc(budget.search_limit)}" ${task.state !== 'paused_budget' ? 'disabled' : ''}></label>
-    <label>审核人<input data-field="reviewer" autocomplete="name"></label>
-    <label>操作原因<input data-field="reason"></label>
-    <div class="flex">
+  return `<section class="sec-inset sec-audit" id="severity-${esc(aid)}" data-revision="${task.revision}" data-acceptance-limit="${esc(budget.acceptance_limit)}">
+    <div class="sec-card-head"><h3>审计任务 <span class="sec-mono">${esc(aid)}</span></h3>
+      ${pill(labels[task.state] || task.state, task.state === "completed" ? "ok" : task.state === "cancelled" ? "" : "warn")}</div>
+    ${task.error ? `<p class="sec-note" role="status">${esc(task.error)}</p>` : ""}
+    <p class="small muted">构建 ${task.build_count} / 独立审计 ${task.audit_count} / 规则 ${task.rule_count}</p>
+    <p class="small">预算单位：${esc(budget.mode === 'money' ? Object.values(budget.prices)[0]?.currency || '金额' : 'token')}；已发生 ${esc(budget.spent.search)}；费用保留 ${esc(budget.reserved.search)}</p>
+    <div class="sec-form">
+      <label>总额度<input data-field="total_limit" value="${esc(budget.total_limit)}" ${task.state !== 'paused_budget' ? 'disabled' : ''}></label>
+      <label>审计额度<input data-field="search_limit" value="${esc(budget.search_limit)}" ${task.state !== 'paused_budget' ? 'disabled' : ''}></label>
+      <label>审核人<input data-field="reviewer" autocomplete="name"></label>
+      <label>操作原因<input data-field="reason"></label>
+    </div>
+    <div class="sec-actions">
       ${resumable ? `<button onclick="severityAuditAction('${aid}','execute',this)">执行 / 继续</button>` : ''}
       ${task.state === 'paused_budget' ? `<button onclick="severityAuditAction('${aid}','budget',this)">增加预算</button>` : ''}
-      ${!['completed','cancelled'].includes(task.state) ? `<button onclick="severityAuditAction('${aid}','cancel',this)">停止</button>` : ''}
-      ${task.state === 'completed' ? `<button onclick="severityAuditAction('${aid}','verify-evidence',this)">核验完整证据</button><button onclick="severityAuditAction('${aid}','activate',this)">正式激活检测器</button>` : ''}
+      ${!['completed','cancelled'].includes(task.state) ? `<button class="ghost" onclick="severityAuditAction('${aid}','cancel',this)">停止</button>` : ''}
+      ${task.state === 'completed' ? `<button class="ghost" onclick="severityAuditAction('${aid}','verify-evidence',this)">核验完整证据</button><button onclick="severityAuditAction('${aid}','activate',this)">正式激活检测器</button>` : ''}
     </div>
     ${task.metrics.audit ? `<p>独立审计统计：${task.metrics.audit.eligible ? '达到冻结门槛' : '未达到冻结门槛'}；激活需另行核验。</p>` : ''}
   </section>`;
@@ -3173,22 +3235,25 @@ function linesToIds(id) {
   return document.getElementById(id).value.split("\n").map(s => s.trim()).filter(Boolean);
 }
 async function calibrateJudge(button) {
+  if (button.disabled) return;
+  const current = pageGuard();
   button.disabled = true;
   try {
     const select = document.getElementById("jdg-selected");
     const jid = select.value;
+    const live = () => current() && select.isConnected && select.value === jid;
     if (!jid) throw new Error("请先选择评价器。");
     const payload = {build_refs:linesToIds("jdg-build"),audit_refs:linesToIds("jdg-audit")};
     if (select.selectedOptions[0].dataset.recheck==="true") {
       if (!payload.audit_refs.length) throw new Error("请填写独立审计集，每个维度须包含人工 0 分和 3 分对照。");
       const count = 2 * payload.audit_refs.length;
-      const go = await uiConfirm({tone:"warn",title:"确认额外复判调用",okText:"确认并运行校准",
+      const go = await uiConfirm({tone:"warn",title:"确认额外复判调用",okText:"确认并运行校准", opener:button, current:live,
         message:`每条审计样本同顺序复判一次，再交换参考与输出顺序复判一次。共额外 ${count} 次模型调用，真实连接可能额外收费。重复检查不增加独立样本数。每个维度须含人工 0 分和 3 分对照。`});
-      if (!go || !select.isConnected || select.value!==jid) return;
+      if (!go || !live()) return;
       payload.confirm_recheck_calls = count;
     }
     const r = await api("POST", `/judges/${jid}/calibrate`,payload);
-    if (!select.isConnected || select.value!==jid) return;
+    if (!live()) return;
     const out = document.getElementById("jdg-feedback");
     const admission = r.metrics?.admission;
     const result = admission?.eligible !== true
@@ -3199,13 +3264,12 @@ async function calibrateJudge(button) {
     out.innerHTML = `<p>${esc(result)}</p>${TaskInspector.recheckResult(r)}
       <details><summary>查看本次校准的完整指标</summary><pre id="jdg-out"></pre></details>`;
     out.querySelector("#jdg-out").textContent = "状态：" + r.status + "\n" + JSON.stringify(r.metrics,null,2);
-  } catch (e) { toast(errText(e), true); }
+  } catch (e) { if (current()) toast(errText(e), true); }
   finally { button.disabled = false; }
 }
 
 /* ---------------- 高级功能：提示词库 ---------------- */
 PAGES.prompts = async (p) => {
-  advIntro("所有提示词版本都在这里：人工版本与优化候选并存，随时复制、对比或手动新建；运行与发布永远引用明确版本。")
   const ps = await api("GET", `/projects/${p.id}/prompts`);
   const rel = await api("GET", `/projects/${p.id}/releases`);
   const rows = ps.prompts.map(v => `
@@ -3213,27 +3277,31 @@ PAGES.prompts = async (p) => {
     <td>${pill(v.origin === "optimizer" ? "优化候选" : "人工", v.origin === "optimizer" ? "brand" : "")}</td>
     <td class="small">${esc(v.variables.join("、"))}</td>
     <td class="small">${v.length || v.body.length} 字</td>
-    <td class="small">${esc(v.hash.slice(0, 10))}</td>
-    <td>${rel.current && rel.current.prompt_version_id === v.id ? pill("当前使用", "ok") : ""}
-    <button class="grey" onclick="copyPrompt('${v.id}')">复制</button></td>
-    <td class="small" style="white-space:normal">${esc(v.hypothesis || "")}</td></tr>`).join("");
+    <td class="sec-mono">${esc(v.hash.slice(0, 10))}</td>
+    <td>${rel.current && rel.current.prompt_version_id === v.id ? pill("当前使用", "ok") : '<span class="muted">—</span>'}</td>
+    <td class="sec-wrap-cell">${esc(v.hypothesis || "—")}</td>
+    <td><button class="ghost" onclick="copyPrompt('${v.id}')">复制</button></td></tr>`).join("");
   const runtimeFields = p.contract.runtime_fields.map(f => f.name).join("、");
   return `
-  ${advIntro("所有提示词版本都在这里：人工版本与优化候选并存，随时复制、对比或手动新建；运行与发布永远引用明确版本。")}
-  <div class="card"><b>提示词版本库</b>
-    <p class="muted small">运行时白名单变量：${esc(runtimeFields)}。每次运行都引用明确版本，不会受后续修改影响；新增版本不会改变“当前使用”的版本。</p>
-    <table><tr><th>名称</th><th>版本</th><th>来源</th><th>变量</th><th>长度</th><th>哈希</th><th>指针</th><th>假设</th></tr>${rows}</table>
-  </div>
-  <div class="card"><b>新建版本</b>
-    <label>名称</label><input id="pv-name" value="人工修改版">
-    <label>正文（可用 {{变量}}）</label>
-    <textarea id="pv-body"></textarea>
-    <label>变量（逗号分隔，必须属于白名单）</label>
-    <input id="pv-vars" value="${esc(runtimeFields)}">
-    <label>冻结组件（JSON数组，可空）</label>
-    <input id="pv-frozen" value='[]'>
-    <div style="margin-top:8px"><button onclick="createPromptAdv()">创建新版本</button></div>
-  </div>`;
+  <section class="card sec-card">
+    <div class="sec-card-head">${secondaryHeading("提示词版本库")}${pill(`共 ${ps.prompts.length} 个`)}</div>
+    <p class="muted small">运行与发布引用明确版本。人工版本和优化候选都保留，新增版本不会改变当前使用版本。</p>
+    ${rows ? secondaryTable("提示词版本库", ["名称", "版本", "来源", "变量", "长度", "哈希", "状态", "假设", "操作"], rows, "sec-prompt-table")
+      : secondaryEmpty("还没有提示词版本", "可在下方创建人工版本。对比版本在试运行页。")}
+  </section>
+  <section class="card sec-card">
+    ${secondaryHeading("新建版本")}
+    <p class="muted small">运行时白名单变量：${esc(runtimeFields || "无")}。</p>
+    <div class="sec-form">
+      <div class="sec-field sec-wide"><label for="pv-name">名称</label><input id="pv-name" value="人工修改版"></div>
+      <div class="sec-field sec-wide"><label for="pv-body">正文（可用 {{变量}}）</label>
+        <textarea id="pv-body" class="sec-editor" spellcheck="false"></textarea></div>
+      ${secondaryField("pv-vars", "变量（逗号分隔，必须属于白名单）",
+        `<input id="pv-vars" class="sec-mono" value="${esc(runtimeFields)}">`)}
+      ${secondaryField("pv-frozen", "冻结组件（JSON数组，可空）", '<input id="pv-frozen" class="sec-mono" value="[]">')}
+    </div>
+    <div class="sec-actions"><button onclick="createPromptAdv()">创建新版本</button></div>
+  </section>`;
 };
 async function createPromptAdv() {
   const frozen = document.getElementById("pv-frozen").value.trim();
@@ -3250,39 +3318,45 @@ async function createPromptAdv() {
 
 /* ---------------- 高级功能：试运行 ---------------- */
 PAGES.playground = async (p) => {
-  advIntro("单条试运行：选一个版本和一条案例立刻执行，用于快速检查格式与效果；每次调用都计入账本。")
   const [ps, items] = await Promise.all([
     api("GET", `/projects/${p.id}/prompts`), api("GET", `/projects/${p.id}/items?size=100`)]);
   const pvOpts = ps.prompts.map(v =>
     `<option value="${v.id}">${esc(v.name)} v${v.version_no}（${esc(originLabel(v.origin))}）</option>`).join("");
   const itOpts = items.items.map(i =>
     `<option value="${i.id}">${esc(i.case_id)}</option>`).join("");
+  const versions = pvOpts || '<option value="">暂无提示词版本</option>';
+  const cases = itOpts || '<option value="">暂无可用案例</option>';
   return `
-  ${advIntro("单条试运行：选一个版本和一条案例立刻执行，用于快速检查格式与效果；每次调用都计入账本。")}
-  <div class="card"><b>试运行（单条真实请求，全部计量）</b>
-    <div class="flex">
-      <div><label>提示词版本</label><select id="tr-pv">${pvOpts}</select></div>
-      <div><label>案例</label><select id="tr-item">${itOpts}</select></div>
-      <div style="flex:0"><button onclick="trial()">执行试运行</button></div>
+  <section class="card sec-card">
+    ${secondaryHeading("单条试运行")}
+    <p class="muted small">选择一个版本和一条案例，即可快速核对格式和输出。每次请求都计入账本。</p>
+    <div class="sec-form sec-inline-actions">
+      ${secondaryField("tr-pv", "提示词版本", `<select id="tr-pv">${versions}</select>`)}
+      ${secondaryField("tr-item", "案例", `<select id="tr-item">${cases}</select>`)}
+      <button onclick="trial()" ${pvOpts && itOpts ? "" : "disabled"}>执行试运行</button>
     </div>
-    <div id="tr-out"></div>
-  </div>
-  <div class="card"><b>版本对比</b>
-    <div class="flex">
-      <div><label>版本A</label><select id="df-a">${pvOpts}</select></div>
-      <div><label>版本B</label><select id="df-b">${pvOpts}</select></div>
-      <div style="flex:0"><button class="ghost" onclick="diffPrompt()">对比</button></div>
+    ${pvOpts && itOpts ? "" : '<p class="sec-note">需要至少一个提示词版本和一条案例。</p>'}
+    <div id="tr-out" aria-live="polite"></div>
+  </section>
+  <section class="card sec-card">
+    ${secondaryHeading("版本对比")}
+    <div class="sec-form sec-inline-actions">
+      ${secondaryField("df-a", "版本 A", `<select id="df-a">${versions}</select>`)}
+      ${secondaryField("df-b", "版本 B", `<select id="df-b">${versions}</select>`)}
+      <button class="ghost" onclick="diffPrompt()" ${pvOpts ? "" : "disabled"}>对比</button>
     </div>
-    <pre id="df-out" class="hidden"></pre>
-  </div>`;
+    <pre id="df-out" class="hidden" tabindex="0" aria-label="版本差异"></pre>
+  </section>`;
 };
 async function trial() {
   const r = await api("POST", `/prompts/${document.getElementById("tr-pv").value}/trial`,
     { item_id: document.getElementById("tr-item").value });
   document.getElementById("tr-out").innerHTML = `
-    <div style="margin-top:10px"><b>输出（${r.generation.status}）</b>
-    <div class="out-text">${esc(r.generation.text || r.generation.error || "")}</div>
-    ${r.evaluation ? `<b>评价</b><pre>${esc(JSON.stringify(r.evaluation, null, 2))}</pre>` : ""}</div>`;
+    <section class="sec-inset">
+      <div class="sec-card-head"><h3>输出</h3>${pill(r.generation.status)}</div>
+      <div class="sec-readable">${esc(r.generation.text || r.generation.error || "")}</div>
+      ${r.evaluation ? `<details class="sec-fold"><summary>查看评价</summary><pre tabindex="0">${esc(JSON.stringify(r.evaluation, null, 2))}</pre></details>` : ""}
+    </section>`;
 }
 async function diffPrompt() {
   const a = document.getElementById("df-a").value, b = document.getElementById("df-b").value;
@@ -3296,7 +3370,6 @@ async function diffPrompt() {
 
 /* ---------------- 高级功能：实验配置 ---------------- */
 PAGES.experiment = async (p,inspection) => {
-  advIntro("高级启动入口：完整配置快照、分阶段预算与批量模式。常规使用建议走左侧六步流程。")
   const [ps, mans, rs, js, conns, prices] = await Promise.all([
     api("GET", `/projects/${p.id}/prompts`), api("GET", `/projects/${p.id}/manifests`),
     api("GET", `/projects/${p.id}/rubrics`), api("GET", `/projects/${p.id}/judges`),
@@ -3317,48 +3390,55 @@ PAGES.experiment = async (p,inspection) => {
   window._budgetMode = "token";
   window._budgetDrafts = {};
   return `
-  ${advIntro("高级启动入口：完整配置快照、分阶段预算与批量模式。常规使用建议走左侧六步流程。")}
   ${TaskInspector.gate(p,inspection)}
-  <div class="card"><b>实验配置与启动（高级）</b>
-    <p class="muted small">启动时会保存全部版本的快照（之后改配置不影响进行中的运行）；搜索与独立验证的预算分开记账；没有核实过价格时只能按 token 数设上限；同一键重复点击只会创建一次运行。</p>
-    <div class="grid2">
-      <div><label>基线提示词版本</label><select id="ex-pv">${pvOpts}</select></div>
-      <div><label>切分清单</label><select id="ex-man">${manOpts}</select></div>
-      <div><label>评价标准</label><select id="ex-rubric">${rubOpts}</select></div>
-      <div><label>评价器（批量模式必须通过校准准入）</label><select id="ex-judge">${judgeOpts}</select></div>
-      <div><label>模式</label><select id="ex-mode"><option value="explore">explore 探索</option>
+  <section class="card sec-card sec-experiment">
+    ${secondaryHeading("配置与启动")}
+    <p class="muted small">常规使用建议走六步流程。这里可冻结完整的配置快照，分别设置搜索和独立验收预算；同一键重复点击只创建一次运行。</p>
+    <fieldset class="sec-inset"><legend>版本与模式</legend><div class="sec-form">
+      <div><label for="ex-pv">基线提示词版本</label><select id="ex-pv">${pvOpts || '<option value="">暂无基线提示词</option>'}</select></div>
+      <div><label for="ex-man">切分清单</label><select id="ex-man">${manOpts || '<option value="">暂无冻结清单</option>'}</select></div>
+      <div><label for="ex-rubric">评价标准</label><select id="ex-rubric">${rubOpts || '<option value="">暂无已发布标准</option>'}</select></div>
+      <div><label for="ex-judge">评价器（批量模式必须通过校准准入）</label><select id="ex-judge">${judgeOpts}</select></div>
+      <div><label for="ex-mode">模式</label><select id="ex-mode"><option value="explore">explore 探索</option>
         <option value="batch">batch 批量</option></select></div>
-      <div><label>生成/评价/优化连接</label><select id="ex-conn" onchange="updateBudgetUnit()">${connOpts}</select></div>
+      <div><label for="ex-conn">生成/评价/优化连接</label><select id="ex-conn" onchange="updateBudgetUnit()">${connOpts || '<option value="">暂无可用连接</option>'}</select></div>
+      <div class="sec-note sec-wide">写入快照：开发集 <b>${devIds.length}</b> 条 / 选择集 <b>${selIds.length}</b> 条</div>
+    </div></fieldset>
+    <fieldset class="sec-inset"><legend>搜索策略</legend><div class="sec-form">
+      <div><label for="ex-strategy">搜索策略</label><select id="ex-strategy" onchange="updateAdvancedOptimizationStrategy()">
+        <option value="reflection">反思式逐轮优化</option><option value="single">单次反思改写</option>
+        <option value="gepa">GEPA 前沿搜索（可选扩展）</option></select></div>
       <div><label for="ex-cand">优化轮数上限</label><input id="ex-cand" type="number" min="0" max="10000" value="3"></div>
       <div hidden><label for="ex-gepa-rounds">GEPA 迭代上限（轮）</label><input id="ex-gepa-rounds" type="number" min="1" max="10000" value="3" disabled>
         <p class="muted small">未产生候选也算一轮。连续无改善指完整可评的选择集平均分未提高。</p></div>
-      <div><label>搜索策略</label><select id="ex-strategy" onchange="updateAdvancedOptimizationStrategy()">
-        <option value="reflection">反思式逐轮优化</option><option value="single">单次反思改写</option>
-        <option value="gepa">GEPA 前沿搜索（可选扩展）</option></select></div>
-      <div hidden><label for="ex-gepa-calls">GEPA 案例评价上限（次）</label><input id="ex-gepa-calls" type="number" min="1" max="10000" value="40" disabled>
+      <div class="sec-wide" hidden><label for="ex-gepa-calls">GEPA 案例评价上限（次）</label><input id="ex-gepa-calls" type="number" min="1" max="10000" value="40" disabled>
         <p class="muted small">这不是模型请求数。最低为选择案例数 × 2 + 2。默认每批 3 条，首轮额度紧时预先改为 1 或 2 条；不拆开配对或选择集。生成、改写和完整复核另受模型请求与费用预算限制。</p></div>
-      <div><label>开发集抽样</label><input id="ex-sample" type="number" value="8"></div>
-      <div><label>最小提升阈值</label><input id="ex-delta" type="number" step="0.01" value="0.05"></div>
-      <div><label>连续无改善停止（轮）</label><input id="ex-stall" type="number" min="1" max="10000" value="2"></div>
-      <div><label>提示词长度上限（字）</label><input id="ex-len" type="number" value="4000"></div>
-      <div><label>人工参与模式</label><select id="ex-human"><option value="">自动连续执行</option>
-        <option value="1">每轮等待人工评价</option></select><p class="muted small">GEPA目前连续搜索，不支持逐轮人工暂停。</p></div>
-      <div><label>独立考试的最终评价</label><select id="ex-final-eval"><option value="human">人工逐侧盲评</option><option value="model">模型评价（须选定已校准且通过严重风险审计的评价器）</option></select></div>
-      <div><label>预算模式</label><select id="ex-bmode" onchange="changeBudgetMode()"><option value="token">Token 用量</option>
+      <div><label for="ex-sample">开发集抽样</label><input id="ex-sample" type="number" value="8"></div>
+      <div><label for="ex-delta">最小提升阈值</label><input id="ex-delta" type="number" step="0.01" value="0.05"></div>
+      <div><label for="ex-stall">连续无改善停止（轮）</label><input id="ex-stall" type="number" min="1" max="10000" value="2"></div>
+      <div><label for="ex-len">提示词长度上限（字）</label><input id="ex-len" type="number" value="4000"></div>
+    </div>${searchLimitFields("ex")}</fieldset>
+    <fieldset class="sec-inset"><legend>人工参与与最终评价</legend><div class="sec-form">
+      <div><label for="ex-human">人工参与模式</label><select id="ex-human"><option value="">自动连续执行</option>
+        <option value="1">每轮等待人工评价</option></select><p class="muted small">GEPA 目前连续搜索，不支持逐轮人工暂停。</p></div>
+      <div><label for="ex-final-eval">独立考试的最终评价</label><select id="ex-final-eval"><option value="human">人工逐侧盲评</option><option value="model">模型评价（须选定已校准且通过严重风险审计的评价器）</option></select></div>
+    </div></fieldset>
+    <fieldset class="sec-inset"><legend>预算</legend><div class="sec-form">
+      <div class="sec-wide"><label for="ex-bmode">预算模式</label><select id="ex-bmode" onchange="changeBudgetMode()"><option value="token">Token 用量</option>
         <option value="money">金额估算</option></select></div>
+    </div><div class="sec-form sec-three">
       <div><label id="ex-total-label" for="ex-btotal">总额度（token）</label><input id="ex-btotal" type="number" min="0" value="2000000"></div>
       <div><label id="ex-search-label" for="ex-bsearch">搜索额度（token）</label><input id="ex-bsearch" type="number" min="0" value="1200000"></div>
       <div><label id="ex-accept-label" for="ex-baccept">验收预留（token）</label><input id="ex-baccept" type="number" min="0" value="600000"></div>
     </div>
-    ${searchLimitFields("ex")}
-    <p id="ex-budget-help" class="small muted">Token额度包含输入与输出；在途和费用未知请求会保留预留。</p>
-    <div class="small muted" style="margin-top:6px">开发集 ${devIds.length} 条 / 选择集 ${selIds.length} 条将按快照写入</div>
-    <div style="margin-top:10px">
+      <p id="ex-budget-help" class="small muted">Token额度包含输入与输出；在途和费用未知请求会保留预留。</p>
+    </fieldset>
+    <div class="sec-actions">
       <button class="ghost" data-new-run onclick="validateRun()">校验并预估</button>
       <button data-new-run onclick="startRunAdv()">启动实验</button>
     </div>
-    <pre id="ex-out" class="hidden"></pre>
-  </div>`;
+    <pre id="ex-out" class="hidden" tabindex="0" aria-label="配置校验结果"></pre>
+  </section>`;
 };
 function updateAdvancedOptimizationStrategy() {
   const strategy = document.getElementById("ex-strategy").value;
@@ -3445,38 +3525,57 @@ PAGES.acceptance = async (p,inspection) => {
     api("GET", `/projects/${p.id}/runs`), api("GET", `/projects/${p.id}/reports`)]);
   const done = runs.runs.filter(r => r.state === "completed" && r.locked_candidate && TaskInspector.runAllowed(inspection,r));
   const runOpts = done.map(r => `<option value="${r.id}">${esc(r.id)}（锁定：${esc(r.locked_candidate || "未锁定")}）</option>`).join("");
-  const repRows = reps.reports.map(r=>reportRow(p.id,r,false)).join("")
-    || `<tr><td colspan="4" class="muted small" style="text-align:center">暂无报告——完成独立验证后自动生成</td></tr>`;
+  const repRows = reps.reports.map(r=>reportRow(p.id,r,false)).join("");
   return `
-  ${advIntro("独立验收的原始入口；常规使用建议走第五步「用新例子验证」，那里有更完整的报告解读。")}
   ${TaskInspector.gate(p,inspection)}
-  <div class="card"><b>发起独立验收</b>
-    <p class="muted small">必须先在运行详情里锁定候选；解封后考题一次性消耗。</p>
-    <div class="flex"><div><label for="acc-run">已完成并锁定的运行</label><select id="acc-run" ${done.length?'':'disabled'}>${runOpts || '<option value="">暂无可验证运行</option>'}</select></div>
-    <div style="flex:0"><button data-new-run onclick="acceptRun()" ${done.length?'':'disabled'}>查看任务或前往验证</button></div></div>
-  </div>
-  <div class="card"><b>验收报告</b>
-    ${reps.reports.length ? `<table><tr><th>报告</th><th>结论</th><th>配对差异</th><th>规模</th></tr>${repRows}</table>`
-      : `<p class="muted small">暂无报告。</p>`}
-  </div>`;
+  <section class="card sec-card">
+    ${secondaryHeading("独立验收")}
+    <p class="muted small">先在运行详情锁定候选。解封后考题一次性消耗；第五步「用新例子验证」提供更完整的报告解读。</p>
+    <div class="sec-form sec-single sec-inline-actions">
+      ${secondaryField("acc-run", "已完成并锁定的运行", `<select id="acc-run" ${done.length?'':'disabled'}>${runOpts || '<option value="">暂无可验证运行</option>'}</select>`)}
+      <button data-new-run onclick="acceptRun()" ${done.length?'':'disabled'}>查看任务或前往验证</button>
+    </div>
+  </section>
+  <section class="card sec-card">
+    <div class="sec-card-head">${secondaryHeading("验收报告")}${pill(`共 ${reps.reports.length} 份`)}</div>
+    ${repRows ? secondaryTable("验收报告", ["报告", "结论", "配对差异", "规模"], repRows)
+      : secondaryEmpty("暂无验收报告", "完成独立验收后会生成报告。")}
+  </section>`;
 };
 
 /* ---------------- 高级功能：使用与反馈 ---------------- */
 PAGES.learning = async (p) => {
   const progress=await getProgress(p.id);
-  if(!progress.report_id) return '<div class="card"><h2>本轮没有已结束的验收报告</h2><p>先完成独立验收，才可把已暴露的结果用于下一轮开发。</p></div>';
+  if (!progress.report_id) return `<section class="card sec-card">
+    ${secondaryHeading("验收观察")}
+    ${secondaryEmpty("本轮没有已结束的验收报告", "先完成独立验收，才可使用已暴露的结果。")}
+    <div class="sec-actions"><a href="#/proj/${esc(p.id)}/verify">前往用新例子验证</a></div>
+  </section>`;
   const view=await api('GET',`/projects/${p.id}/reports/${progress.report_id}/learning`);
   window._learningContext={pid:p.id,...view};
-  return `<div class="card"><h2>把验收观察用于下一轮开发</h2><p>${esc(view.note)}</p>
-    <p class="small muted">只转入你明确选择的案例。原参考资料保留原值，不用AI输出自动制造答案；“可能原因”仍需复测。转入后回第二步冻结当前用途，再启动下一轮。</p></div>
-    ${view.items.map((item,index)=>`<section class="card"><h2>案例 ${esc(item.case_id)}</h2><p>原来源：${esc(item.source_group_id)}</p>
-      <details><summary>查看原输入与已结束的输出</summary><pre>${esc(JSON.stringify(item.runtime_input,null,2))}</pre>
-      ${item.outputs.map(output=>`<h3>${output.role==='candidate'?'候选输出':'原版输出'}（${esc(output.status)}）</h3><pre>${esc(output.text)}</pre>`).join('')}</details>
-      ${item.transfer ? `<p id="learning-saved-${index}">已转入练习，原制品和报告保持不变。</p>` : `<label for="learning-problem-${index}">你观察到的具体问题</label><textarea id="learning-problem-${index}"></textarea>
-      <label for="learning-expected-${index}">下一轮希望达到的表现</label><textarea id="learning-expected-${index}"></textarea>
-      <label><input type="checkbox" id="learning-confirm-${index}">确认用于开发；该来源及同内容不能再次作为新验证证据</label>
-      <button id="learning-transfer-${index}" onclick="transferLearning(${index})">确认转入下一轮练习</button>`}</section>`).join('')}
-    <a href="#/proj/${p.id}/evaluate" role="button" class="nav-button">返回第二步，冻结用途并准备下一轮</a>`;
+  return `<section class="card sec-card">
+      <div class="sec-card-head">${secondaryHeading("把验收观察用于下一轮开发")}${pill(`共 ${view.items.length} 个案例`)}</div>
+      <p>${esc(view.note)}</p>
+      <p class="muted small">只转入明确选择的案例，保留原参考资料，不将 AI 输出当作答案。“可能原因”仍需复测。转入后回第二步冻结用途，再启动下一轮。</p>
+      ${view.items.length ? "" : secondaryEmpty("没有可转入的案例", "原报告和制品保持不变。")}
+    </section>
+    ${view.items.map((item,index)=>`<section class="card sec-card">
+      <div class="sec-card-head">${secondaryHeading(`案例 ${item.case_id}`)}${item.transfer ? pill("已转入练习","ok") : ""}</div>
+      <p class="small muted">原来源：<span class="sec-mono">${esc(item.source_group_id)}</span></p>
+      <details class="sec-fold"><summary>查看原输入与已结束的输出</summary>
+        <h3>原输入</h3><pre tabindex="0">${esc(JSON.stringify(item.runtime_input,null,2))}</pre>
+        <div class="sec-compare">${item.outputs.map(output=>`<section>
+          <div class="sec-card-head"><h3>${output.role==='candidate'?'候选输出':'原版输出'}</h3>${pill(output.status)}</div>
+          <div class="sec-readable">${esc(output.text)}</div>
+        </section>`).join('')}</div></details>
+      ${item.transfer ? `<p id="learning-saved-${index}">已转入练习，原制品和报告保持不变。</p>` : `<div class="sec-form">
+        ${secondaryField(`learning-problem-${index}`, "你观察到的具体问题", `<textarea id="learning-problem-${index}"></textarea>`)}
+        ${secondaryField(`learning-expected-${index}`, "下一轮希望达到的表现", `<textarea id="learning-expected-${index}"></textarea>`)}
+        <label class="sec-check sec-wide"><input type="checkbox" id="learning-confirm-${index}">确认用于开发；该来源及同内容不能再次作为新验证证据</label>
+      </div>
+      <div class="sec-actions"><button id="learning-transfer-${index}" onclick="transferLearning(${index})">确认转入下一轮练习</button></div>`}
+    </section>`).join('')}
+    <div class="sec-actions"><a href="#/proj/${p.id}/evaluate" role="button" class="nav-button">返回第二步，冻结用途并准备下一轮</a></div>`;
 };
 async function transferLearning(index) {
   const context=window._learningContext;
@@ -3581,61 +3680,71 @@ PAGES.usage = async (p, inspection) => {
       isSame ? (current.id === h.id ? "正在使用" : "与当前相同") : "暂无正式版本";
     return `<tr data-release-id="${esc(h.id)}">
       <td><b>${esc(label(h.prompt_version_id))}</b>
-        <details><summary class="small">记录与报告 · ${esc(h.id.slice(-6))}</summary>
-          <div class="small">发布：${esc(h.id)}<br>版本：${esc(h.prompt_version_id)}<br>模型：${esc(h.model_config?.model || "未记录")}<br>报告：${reportRef(h.report_ref)}</div>
+        <details class="sec-tiny-fold"><summary>记录与报告 · ${esc(h.id.slice(-6))}</summary>
+          <dl class="sec-meta"><div><dt>发布</dt><dd>${esc(h.id)}</dd></div>
+            <div><dt>版本</dt><dd>${esc(h.prompt_version_id)}</dd></div>
+            <div><dt>模型</dt><dd>${esc(h.model_config?.model || "未记录")}</dd></div>
+            <div><dt>报告</dt><dd>${reportRef(h.report_ref)}</dd></div>
+          </dl>
         </details></td>
       <td>${pill(status, h.status === "trial" || !allowed ? "warn" : h.status === "active" ? "ok" : "")}</td>
-      <td class="small">${esc(fmtTime(h.created_at))}</td>
+      <td class="sec-mono">${esc(fmtTime(h.created_at))}</td>
       <td>${canRestore ? `<button class="ghost" data-rollback="${esc(h.id)}" data-version="${esc(h.prompt_version_id)}"
         data-label="${esc(label(h.prompt_version_id))}" data-report="${esc(h.report_ref)}"
         aria-label="回滚到${esc(label(h.prompt_version_id))}，记录${esc(h.id.slice(-6))}" onclick="release('rollback',this)">回滚到此版</button>` : `<span class="small muted">${why}</span>`}</td>
     </tr>`;
-  }).join("") || '<tr><td colspan="4" class="small muted">尚无记录。试用和正式采用后都会在这里保留历史。</td></tr>';
+  }).join("");
   const fbRows = fb.feedback.map(f => `
-    <tr><td class="small">${esc({direct:"直接采用",minor_edit:"轻微修改",major_edit:"实质修改",abandoned:"放弃"}[f.adoption] || f.adoption)}</td><td class="small">${esc(f.reason)}</td>
-    <td class="small">${esc(f.status === "pending_review" ? "待核验" : f.status)}</td><td class="small">${esc(fmtTime(f.created_at))}</td></tr>`).join("")
-    || `<tr><td colspan="4" class="muted small" style="text-align:center">暂无反馈，使用后可回来记录实际效果。</td></tr>`;
+    <tr><td>${esc({direct:"直接采用",minor_edit:"轻微修改",major_edit:"实质修改",abandoned:"放弃"}[f.adoption] || f.adoption)}</td><td>${esc(f.reason)}</td>
+    <td>${pill(f.status === "pending_review" ? "待核验" : f.status, f.status === "pending_review" ? "warn" : "")}</td>
+    <td class="sec-mono">${esc(fmtTime(f.created_at))}</td></tr>`).join("");
   return `
-  ${advIntro("正式采用和回滚只切换本项目的使用版本。试用不会替换正式版本，所有历史记录都会保留。")}
   ${TaskInspector.gate(p,inspection)}
   <section id="release-panel" data-project="${esc(p.id)}" data-archived="${archived}"
     data-current="${esc(current?.id || '')}" data-revision="${current?.revision || 0}"
     data-version="${esc(current?.prompt_version_id)}" data-report="${esc(current?.report_ref)}"
     data-label="${esc(current ? label(current.prompt_version_id) : '尚无正式版本')}">
-    <div class="card"><b>当前使用版本</b>
-      ${current ? `<p>${esc(label(current.prompt_version_id))} · ${esc(current.model_config?.model || "模型未记录")}
-          ${qualified(current) ? pill("报告核验通过","ok") : pill("历史采用，需重新验收","warn")}</p>
-        <div class="small">绑定报告：${reportRef(current.report_ref)}</div>
-        <div class="small muted">发布：${esc(current.id)} · ${esc(fmtTime(current.created_at))}</div>`
+    <section class="card sec-card sec-feature">${secondaryHeading("当前使用版本")}
+      ${current ? `<div class="sec-card-head"><h3 class="sec-version">${esc(label(current.prompt_version_id))}</h3>
+          ${qualified(current) ? pill("报告核验通过","ok") : pill("历史采用，需重新验收","warn")}</div>
+        <dl class="sec-meta"><div><dt>模型</dt><dd>${esc(current.model_config?.model || "模型未记录")}</dd></div>
+        <div><dt>绑定报告</dt><dd>${reportRef(current.report_ref)}</dd></div>
+        <div><dt>发布</dt><dd>${esc(current.id)} · ${esc(fmtTime(current.created_at))}</dd></div></dl>`
         : '<p class="muted">尚未正式采用任何版本。</p>'}
-    </div>
-    <div class="card"><b>发布</b>
-      <div class="grid2">
-        <div><label for="rel-pv">提示词版本</label><select id="rel-pv" onchange="updateReleaseEligibility()">${pvOpts}</select></div>
-        <div><label for="rel-rep">验收报告</label><select id="rel-rep" onchange="updateReleaseEligibility()">${repOpts}</select></div>
+    </section>
+    <section class="card sec-card">${secondaryHeading("发布版本")}
+      <p class="muted small">正式采用和回滚只切换本项目的使用版本。试用不会替换正式版本，所有历史记录都会保留。</p>
+      <div class="sec-form">
+        ${secondaryField("rel-pv", "提示词版本", `<select id="rel-pv" onchange="updateReleaseEligibility()">${pvOpts || '<option value="">暂无提示词版本</option>'}</select>`)}
+        ${secondaryField("rel-rep", "验收报告", `<select id="rel-rep" onchange="updateReleaseEligibility()">${repOpts}</select>`)}
       </div>
-      <p class="small muted" role="status" id="release-note">${archived ? "项目已归档，使用记录仅供查看。" :
+      <p class="sec-note small" role="status" id="release-note">${archived ? "项目已归档，使用记录仅供查看。" :
         !ps.prompts.length ? "请先创建提示词版本。" : "正式采用需选择同一版本的合格报告。不选报告时只能试用。"}</p>
-      <div class="flex"><button id="rel-active" disabled onclick="release('active',this)">正式采用</button>
+      <div class="sec-actions"><button id="rel-active" disabled onclick="release('active',this)">正式采用</button>
         <button class="ghost" id="rel-trial" ${archived || !ps.prompts.length ? 'disabled' : ''} onclick="release('trial',this)">另存试用</button></div>
-    </div>
-    <div class="card"><b>发布历史与回滚</b>
-      <p class="muted small">只能回滚到仍通过核验的历史正式版本。确认后将恢复对应的提示词和模型配置，生成一条新的正式记录。</p>
-      <table id="release-history"><tr><th>提示词版本</th><th>状态</th><th>记录时间</th><th>操作</th></tr>${hist}</table>
-    </div>
+    </section>
+    <section class="card sec-card">
+      <div class="sec-card-head">${secondaryHeading("发布历史与回滚")}${pill(`共 ${rel.history.length} 条`)}</div>
+      <p class="muted small">仅可回滚到仍通过核验的历史正式版本；恢复提示词和模型配置后会生成新的正式记录。</p>
+      ${hist ? `<table id="release-history" class="sec-table" aria-label="发布历史">
+        <thead><tr><th scope="col">提示词版本</th><th scope="col">状态</th><th scope="col">记录时间</th><th scope="col">操作</th></tr></thead>
+        <tbody>${hist}</tbody></table>` : `<div id="release-history">${secondaryEmpty("尚无发布记录", "试用和正式采用后会保留历史。")}</div>`}
+    </section>
   </section>
-  <div class="card"><b>使用反馈</b>
-    <div class="grid2">
-      <div><label for="fb-rel">针对发布 ID</label><input id="fb-rel" value="${esc(current?.id || '')}"></div>
-      <div><label for="fb-adopt">采用状态</label><select id="fb-adopt"><option value="direct">直接采用</option>
+  <section class="card sec-card">
+    ${secondaryHeading("使用反馈")}
+    <p class="muted small">反馈先进入待核验池。人工核验后才可能成为练习案例，不会自动视为标准答案。</p>
+    <div class="sec-form">
+      ${secondaryField("fb-rel", "针对发布 ID", `<input id="fb-rel" class="sec-mono" value="${esc(current?.id || '')}">`)}
+      ${secondaryField("fb-adopt", "采用状态", `<select id="fb-adopt"><option value="direct">直接采用</option>
         <option value="minor_edit">轻微修改</option><option value="major_edit">实质修改</option>
-        <option value="abandoned">放弃</option></select></div>
+        <option value="abandoned">放弃</option></select>`)}
+      <div class="sec-field sec-wide"><label for="fb-reason">原因</label><input id="fb-reason"></div>
     </div>
-    <label for="fb-reason">原因</label><input id="fb-reason">
-    <p><button onclick="sendFeedback()">提交反馈</button></p>
-    <p class="muted small">使用反馈会进入待核验池，经人工核验后才可能成为新的练习案例，不会自动当作标准答案。</p>
-    <table><tr><th>采用</th><th>原因</th><th>状态</th><th>时间</th></tr>${fbRows}</table>
-  </div>`;
+    <div class="sec-actions"><button onclick="sendFeedback()">提交反馈</button></div>
+    ${fbRows ? secondaryTable("使用反馈", ["采用", "原因", "状态", "时间"], fbRows)
+      : secondaryEmpty("暂无反馈", "使用后可以回来记录实际效果。")}
+  </section>`;
 };
 function updateReleaseEligibility() {
   const panel = document.getElementById("release-panel");
@@ -3693,7 +3802,7 @@ async function release(mode, button) {
   let intent, written = false;
   try {
     if (rollback || (!trial && (panel.dataset.version !== version || panel.dataset.report !== report))) {
-      const ok = await uiConfirm({tone:"warn", title:rollback ? "确认回滚" : "确认正式采用",
+      const ok = await uiConfirm({tone:"warn", title:rollback ? "确认回滚" : "确认正式采用", opener:button, current:live,
         okText:rollback ? "确认回滚" : "确认采用",
         message:`当前：${from}\n目标：${to}\n目标报告：${report}\n将切换正式使用的提示词与模型配置，保留原记录。`});
       if (!ok || !live()) return;

@@ -358,33 +358,6 @@ html:has(.action-bar) { scroll-padding-bottom: 96px; }
 #app:has(.action-bar) + #toast { top: 16px; bottom: auto; }
 #toast.err { background: var(--error); color: var(--on-error); }
 
-/* Confirmations retain native dialog focus, keyboard and backdrop behavior. */
-html:has(.modal-overlay[open]), body:has(.modal-overlay[open]) { overflow: hidden; }
-.modal-overlay::backdrop { background: transparent; }
-.modal-overlay {
-  width: 100%; height: 100%; max-width: none; max-height: none;
-  margin: 0; border: 0; color: inherit; position: fixed; inset: 0; z-index: 90;
-  background: rgb(54 50 37 / 40%); padding: 16px;
-}
-.modal-overlay[open] { display: flex; align-items: center; justify-content: center; }
-.modal {
-  width: 100%; max-width: 480px; max-height: 100%; overflow: auto; padding: 24px;
-  border-radius: var(--radius-lg); background: var(--panel);
-  box-shadow: 0 8px 32px rgb(54 50 37 / 16%); animation: modalPop var(--surface-enter);
-}
-@keyframes modalPop { from { opacity: 0; transform: translateY(8px); } }
-.modal .m-title { font: 600 18px/26px var(--font-display); margin-bottom: 8px; display: flex;
-  align-items: center; gap: 8px; }
-.modal .m-title .m-ico { width: 24px; height: 24px; border-radius: 50%; display: inline-flex;
-  align-items: center; justify-content: center; font-size: 14px; flex-shrink: 0; }
-.modal .m-ico.ask { background: var(--primary-container); color: var(--on-primary-container); }
-.modal .m-ico.warn { background: var(--warning-container); color: var(--on-warning-container); }
-.modal .m-ico.danger { background: var(--error-container); color: var(--on-error-container); }
-.modal .m-body { color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 46vh; overflow-y: auto; }
-.modal .m-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 24px; }
-.modal .m-foot button { margin: 0; max-width: 100%; }
-.modal .m-foot button:focus { outline: 2px solid var(--primary); outline-offset: 2px; }
-
 .nowrap-actions { white-space: nowrap; }
 .nowrap-actions button { padding: 4px 8px; font-size: 12px; }
 .nowrap-actions button.current { background: var(--primary-container); color: var(--on-primary-container); border-color: var(--primary); }
