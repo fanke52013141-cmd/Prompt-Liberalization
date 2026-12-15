@@ -206,18 +206,29 @@ const {chromium} = require('playwright-core');
     await page.getByRole('button',{name:'全部评审已提交，汇总独立验收报告',exact:true}).click();
     await page.waitForURL(`**/#/proj/${adoptionPid}/verify`);
     const reports=(await api(`/projects/${adoptionPid}/reports`)).reports;
-    assert.equal(reports[0].decision,'verified_improvement');
+    assert.equal(reports[0].decision,'trial_improvement');
+    assert.equal(reports[0].evidence_grade,'demo');
+    assert.equal(reports[0].formal_eligible,false);
     await page.goto(`${base}/#/proj/${adoptionPid}/decide`);
     await page.locator('#decision-adopt').waitFor();
-    assert.equal(await page.locator('#decision-adopt').isEnabled(),true);
-    await page.locator('#decision-adopt').click();
+    assert.equal(await page.locator('#decision-adopt').isEnabled(),false);
+    // A stale submission must not accidentally enable the formal release button.
+    await page.route(`**/projects/${adoptionPid}/workflow/decision`, route=>route.fulfill({
+      status:409, json:{code:'WORKFLOW_CONTEXT_CHANGED',message:'并发操作，请检查最新状态'}
+    }), {times:1});
+    await page.locator('#decision-trial').click();
+    await page.locator('#toast').filter({hasText:'WORKFLOW_CONTEXT_CHANGED'}).waitFor();
+    assert.equal(await page.locator('#decision-adopt').isEnabled(),false);
+    assert.equal(await page.locator('#decision-trial').isEnabled(),true);
+    await page.locator('#decision-trial').click();
     await page.locator('#decision-saved').waitFor();
     await page.reload();
     await page.locator('#decision-saved').waitFor();
-    const release=(await api(`/projects/${adoptionPid}/releases`)).current;
-    assert.equal(release.report_ref,reports[0].id);
-    assert.equal(release.prompt_version_id,reports[0].candidate_ref);
-    assert.equal((await api(`/projects/${adoptionPid}/progress`)).decision.decision,'adopt');
+    const releases=await api(`/projects/${adoptionPid}/releases`);
+    assert.equal(releases.current,null);
+    assert.equal(releases.history[0].status,'trial');
+    assert.equal(releases.history[0].prompt_version_id,reports[0].candidate_ref);
+    assert.equal((await api(`/projects/${adoptionPid}/progress`)).decision.decision,'save_trial');
     await page.screenshot({path:screenshot.replace(/\.png$/, '-adopt.png'),fullPage:true});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth), 'Mobile page must not require horizontal page scrolling');
     await page.getByRole('link',{name:'把本轮验收观察转入下一轮开发 →',exact:true}).click();
@@ -274,9 +285,9 @@ const {chromium} = require('playwright-core');
     assert.equal(job.state,'waiting_human');
     assert.equal(job.family_index,2);
     assert.equal(job.case_count,1);
-    assert.equal((await api(`/projects/${adoptionPid}/releases`)).current.id,release.id);
+    assert.equal((await api(`/projects/${adoptionPid}/releases`)).current,null);
     assert.deepEqual(errors, []);
-    console.log('PASS: complete narrow-screen UI operations; protocol form, immutable version, physical mock baseline/search, six steps, durable decisions; empty custom project prompt/case/freeze/protocol; synthetic blind review and report-bound adoption; explicit learning transfer survives reload and enters next run feedback; next-round new source/freeze/search/lock/exam uses family index 2 and only new material while old active pointer stays intact; no page-wide horizontal scrolling or JS errors');
+    console.log('PASS: complete narrow-screen UI operations; protocol form, immutable version, physical mock baseline/search, six steps, durable decisions; empty custom project prompt/case/freeze/protocol; simulated blind review permits trial only; explicit learning transfer survives reload and enters next run feedback; next-round new source/freeze/search/lock/exam uses family index 2 and only new material while active pointer stays empty; no page-wide horizontal scrolling or JS errors');
   } catch (error) {
     console.error(await page.locator('body').innerText(), errors);
     await page.screenshot({path:screenshot.replace(/\.png$/, '-failure.png'),fullPage:true});

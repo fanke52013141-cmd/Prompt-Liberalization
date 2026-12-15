@@ -32,7 +32,7 @@ def main():
         app = create_app(str(ROOT / "web"))
         with TestClient(app) as client:
             from tests.test_human_acceptance import setup_exam
-            human_data, human_run, _human_view = setup_exam(client)
+            human_data, human_run, _human_view = setup_exam(client, max_candidates=1)
             from tests.test_severity_audits import fixture_audit
             severity_tasks=[]
             for _ in range(2):
@@ -53,7 +53,10 @@ def main():
                                    unknown_budget,'browser-audit-fingerprint')
             ledger.mark_sent_unknown(attempt,unknown_budget)
             severity_tasks.append(unknown_task | {'unknown_attempt':attempt})
-            data = setup_project_with_data(client)
+            from tests.test_exam_batches import add_batch
+            # The previous human exam already consumed the default sealed inputs.
+            data = setup_project_with_data(client, n=10)
+            add_batch(client, data)
             response = client.put("/workflow-api/v1/settings/prices", json={
                 "mock-gen-1": {"in_per_1k": "0.001", "out_per_1k": "0.002", "currency": "CNY"}})
             response.raise_for_status()

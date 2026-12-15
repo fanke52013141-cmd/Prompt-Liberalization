@@ -75,10 +75,17 @@ def import_items(client, pid, items):
     return batch
 
 
-def setup_project_with_data(client, n=12):
+def setup_project_with_data(client, n=12, *, demo=False, declare_origin=True):
     """项目 + 导入 + 分配 dev(8)/select(2)/sealed_test(2) + 冻结 + 已发布标准 + 基线提示词。"""
     pid = make_project(client)["id"]
-    import_items(client, pid, make_items(n))
+    items = make_items(n)
+    if demo:
+        for item in items:
+            item["origin"] = "synthetic"
+    if not declare_origin:
+        for item in items:
+            item.pop("origin")
+    import_items(client, pid, items)
     listing = client.get(f"/workflow-api/v1/projects/{pid}/items?size=100").json()
     ids = [it["id"] for it in listing["items"]]
     client.post(f"/workflow-api/v1/projects/{pid}/split",
@@ -101,7 +108,7 @@ def setup_project_with_data(client, n=12):
 
 
 def start_run(client, pid, prompt_id, rubric_id, max_candidates=2, budget=None, mode="explore",
-              dev_ids=None, wait=True, idem_key=None):
+              dev_ids=None, wait=True, idem_key=None, final_source=None):
     mans = client.get(f"/workflow-api/v1/projects/{pid}/manifests").json()["manifests"]
     draft = {
         "mode": mode,
@@ -118,6 +125,8 @@ def start_run(client, pid, prompt_id, rubric_id, max_candidates=2, budget=None, 
         "budget": budget or {"mode": "token", "total_limit": 10_000_000,
                              "search_limit": 8_000_000, "acceptance_limit": 1_000_000},
     }
+    if final_source:
+        draft["acceptance"] = {"evaluation_source": final_source}
     headers = {"Idempotency-Key": idem_key} if idem_key else {}
     r = client.post(f"/workflow-api/v1/projects/{pid}/runs", json=draft, headers=headers)
     if r.status_code != 202:
@@ -136,3 +145,44 @@ def wait_run(client, rid, timeout=60):
             return run
         time.sleep(0.2)
     raise TimeoutError(f"run {rid} not settled: {run['state']}")
+
+
+@pytest.fixture
+def loopback_models(client):
+    """API-compatible local fixture for policy checks; no external model or business claim."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from prompt_lib.providers import MockProvider
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            role = payload["model"].removeprefix("fixture-")
+            response = MockProvider({}).complete(role, payload["model"], payload["messages"], payload, "fixture")
+            content = json.dumps({"choices": [{"message": {"content": response.text},
+                                                "finish_reason": response.finish}],
+                                  "usage": {"prompt_tokens": response.usage["in"],
+                                            "completion_tokens": response.usage["out"]}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            response = client.put("/workflow-api/v1/settings/connections", json={
+                "id": "local_fixture", "name": "Loopback only", "provider": "openai_compat",
+                "base_url": endpoint, "model": "fixture-generation", "api_key": "PRIVATE_FIXTURE_ONLY"})
+            assert response.is_success, response.text
+            yield {role: {"connection_id": "local_fixture", "model": f"fixture-{role}"}
+                   for role in ("generation", "evaluation", "optimizer")}
+        finally:
+            server.shutdown()
+            worker.join(5)

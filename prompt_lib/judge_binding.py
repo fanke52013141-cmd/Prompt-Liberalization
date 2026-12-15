@@ -45,13 +45,15 @@ def evaluator_binding(db, rubric_id, config):
 def admitted_for(db, judge, rubric_id, config):
     if not judge or judge["status"] != "audited" or judge["rubric_id"] != rubric_id:
         return False
-    metrics = json.loads(judge["metrics_json"] or "{}")
-    if metrics.get("admission", {}).get("eligible") is not True:
-        return False
     try:
+        metrics = json.loads(judge["metrics_json"] or "{}")
+        if metrics.get("admission", {}).get("eligible") is not True:
+            return False
+        from .calibration_recheck import valid_blind_evidence
         return bool(metrics.get("evaluator_binding") and
-                    metrics["evaluator_binding"] == evaluator_binding(db, rubric_id, config))
-    except (BizError, ValueError, TypeError, KeyError):
+                    metrics["evaluator_binding"] == evaluator_binding(db, rubric_id, config) and
+                    valid_blind_evidence(db, judge, metrics))
+    except (BizError, ValueError, TypeError, KeyError, IndexError, AttributeError):
         return False
 
 

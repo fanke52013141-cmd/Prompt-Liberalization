@@ -28,7 +28,7 @@ async function api(method, path, body, headers) {
   let data = null;
   try { data = await res.json(); } catch (e) { data = {}; }
   if (!res.ok) {
-    const msg = data && data.message ? `${data.code}：${data.message}` : `HTTP ${res.status}`;
+    const msg = data?.message ? data.message + (data.code ? `（诊断码：${data.code}）` : "") : `请求失败，请重试（HTTP ${res.status}）`;
     const err = new Error(msg); err.body = data; throw err;
   }
   return data;
@@ -77,28 +77,42 @@ function uiConfirm(opt) {
   return new Promise(resolve => {
     const tone = opt.tone || "ask";
     const ico = { ask: "?", warn: "!", danger: "!" }[tone];
-    const wrap = document.createElement("div");
+    const opener = document.activeElement;
+    const wrap = document.createElement("dialog");
     wrap.className = "modal-overlay";
+    wrap.setAttribute("aria-labelledby", "confirm-title");
+    wrap.setAttribute("aria-describedby", "confirm-message");
     wrap.innerHTML = `
-      <div class="modal" role="dialog" aria-modal="true">
-        <div class="m-title"><span class="m-ico ${tone}">${ico}</span>${esc(opt.title || "请确认")}</div>
-        <div class="m-body">${esc(opt.message || "")}</div>
+      <div class="modal">
+        <div class="m-title" id="confirm-title"><span class="m-ico ${tone}" aria-hidden="true">${ico}</span>${esc(opt.title || "请确认")}</div>
+        <div class="m-body" id="confirm-message">${esc(opt.message || "")}</div>
         <div class="m-foot">
-          <button class="grey" data-act="cancel">${esc(opt.cancelText || "取消")}</button>
+          <button class="grey" data-act="cancel" autofocus>${esc(opt.cancelText || "取消")}</button>
           <button class="${tone === "danger" ? "danger" : ""}" data-act="ok">${esc(opt.okText || "确定")}</button>
         </div>
       </div>`;
-    const done = v => { wrap.remove(); document.removeEventListener("keydown", onKey); resolve(v); };
-    const onKey = e => { if (e.key === "Escape") done(false); };
-    wrap.addEventListener("click", e => {
-      if (e.target === wrap) done(false);
-      const act = e.target.getAttribute && e.target.getAttribute("data-act");
-      if (act === "ok") done(true);
-      if (act === "cancel") done(false);
+    const cancel = wrap.querySelector('[data-act="cancel"]');
+    const confirm = wrap.querySelector('[data-act="ok"]');
+    const done = value => {
+      if (!wrap.open) return;
+      wrap.close();
+      wrap.remove();
+      if (opener?.isConnected) opener.focus({preventScroll: true});
+      resolve(value);
+    };
+    wrap.addEventListener("cancel", e => { e.preventDefault(); done(false); });
+    // showModal makes the page inert. Keep Tab within the two choices too.
+    wrap.addEventListener("keydown", e => {
+      if (e.key !== "Tab") return;
+      if (e.shiftKey && e.target === cancel) { e.preventDefault(); confirm.focus(); }
+      else if (!e.shiftKey && e.target === confirm) { e.preventDefault(); cancel.focus(); }
     });
-    document.addEventListener("keydown", onKey);
+    wrap.addEventListener("click", e => {
+      if (e.target === wrap || e.target === cancel) done(false);
+      else if (e.target === confirm) done(true);
+    });
     document.body.appendChild(wrap);
-    wrap.querySelector('[data-act="ok"]').focus();
+    wrap.showModal();
   });
 }
 
@@ -147,9 +161,22 @@ const ADV_PAGES = [
   ["experiment", "实验配置"], ["runs", "运行记录"], ["acceptance", "验收报告"],
   ["usage", "使用与反馈"],
 ];
+// Keep the six workflow links available. Only secondary links fold on small screens.
+const narrowNav = matchMedia("(max-width: 700px)");
+function syncNavWidth() {
+  document.getElementById("nav-more").open = !narrowNav.matches;
+}
+narrowNav.addEventListener("change", syncNavWidth);
+document.getElementById("nav-more").addEventListener("keydown", event => {
+  if (event.key !== "Escape" || !narrowNav.matches || !event.currentTarget.open) return;
+  event.currentTarget.open = false;
+  event.currentTarget.querySelector("summary").focus();
+});
+syncNavWidth();
 function renderNav() {
   const h = location.hash || "#/projects";
-  let html = `<a href="#/projects" class="${h === "#/projects" || h.startsWith("#/proj/") ? "active" : ""}">项目列表</a>`;
+  let html = `<a href="#/projects" class="${h === "#/projects" ? "active" : ""}">项目列表</a>`;
+  let extra = "";
   if (state.pid) {
     html += `<div class="group">优化流程</div>`;
     for (const s of FLOW_STEPS) {
@@ -157,24 +184,34 @@ function renderNav() {
       html += `<a href="#/proj/${state.pid}/${s.page}" class="${active}">${esc(s.name)}</a>`;
     }
     html += `<a href="#/proj/${state.pid}/home" class="${h.endsWith("/home") ? "active" : ""}">项目主页</a>`;
-    html += `<div class="group">高级功能</div>`;
+    extra += `<div class="group">高级功能</div>`;
     for (const [key, label] of ADV_PAGES) {
       const active = h === `#/proj/${state.pid}/${key}` ? "active" : "";
-      html += `<a href="#/proj/${state.pid}/${key}" class="${active}">${esc(label)}</a>`;
+      extra += `<a href="#/proj/${state.pid}/${key}" class="${active}">${esc(label)}</a>`;
     }
   }
-  html += `<div class="group">系统</div><a href="#/settings" class="${h === "#/settings" ? "active" : ""}">模型设置</a>`
+  extra += `<div class="group">系统</div><a href="#/settings" class="${h === "#/settings" ? "active" : ""}">模型设置</a>`
     + `<a href="#/glossary" class="${h === "#/glossary" ? "active" : ""}">名词解释</a>`;
-  document.getElementById("nav").innerHTML = html;
+  document.getElementById("nav-flow").innerHTML = html;
+  document.getElementById("nav-extra").innerHTML = extra;
+  const current = document.querySelector("#nav .active");
+  current?.setAttribute("aria-current", "page");
+  document.querySelector("#nav-more summary").textContent =
+    current?.closest("#nav-extra") ? current.textContent : "高级与设置";
+  syncNavWidth();
 }
 
 /* ---------------- 路由（§12：运行/版本/报告均可恢复直达） ---------------- */
 async function route() {
+  // An old run poll must never replace an Inspector form or a different project.
+  stopRunView();
   const h = location.hash || "#/projects";
   let m = h.match(/^#\/proj\/([^/]+)\/run\/([^/]+)$/);
   if (m) { state.pid = m[1]; await pageRunDetail(m[2]); renderNav(); return; }
   m = h.match(/^#\/proj\/([^/]+)\/review\/([^/]+)$/);
   if (m) { state.pid = m[1]; await pageHumanExam(m[2]); renderNav(); return; }
+  m = h.match(/^#\/proj\/([\w-]+)\/report\/([\w-]+)$/);
+  if (m) { state.pid = m[1]; await pageReportHistory(m[1],m[2]); renderNav(); return; }
   m = h.match(/^#\/proj\/([^/]+)\/([^/]+)$/);
   if (m) { state.pid = m[1]; await pageProject(m[2]); }
   else if (h === "#/settings") { state.pid = null; await pageSettingsGlobal(); }
@@ -183,7 +220,28 @@ async function route() {
   renderNav();
   window.scrollTo(0, 0);
 }
-function setMain(html) { document.getElementById("main").innerHTML = html; }
+function setMain(html) {
+  const main = document.getElementById("main");
+  main.innerHTML = html;
+  // Older forms place the caption immediately before its input without a for.
+  for (const field of main.querySelectorAll("label:not([for]) + :is(input, select, textarea)[id]")) {
+    const label = field.previousElementSibling;
+    if (!label.control && label.textContent.trim()) label.htmlFor = field.id;
+  }
+  // Mirror table headings beside each value on narrow screens. Leave the
+  // candidate table's own labels and all underlying cells/actions untouched.
+  for (const table of main.querySelectorAll("table:not(.cand-table)")) {
+    const [head, ...rows] = table.rows;
+    if (!head?.querySelector("th")) continue;
+    table.classList.add("record-table");
+    for (const row of rows) {
+      for (const cell of row.cells) {
+        const title = head.cells[cell.cellIndex]?.textContent.trim();
+        if (title && cell.colSpan === 1) cell.dataset.label = title;
+      }
+    }
+  }
+}
 
 /* ---------------- 项目列表（显示真实状态与下一步 §4.1） ---------------- */
 async function pageProjects() {
@@ -304,7 +362,7 @@ async function openDemo() {
   if (btn) { btn.disabled = true; btn.textContent = "正在生成示例（几秒钟）…"; }
   try {
     const r = await api("POST", "/demo/seed");
-    toast(r.created ? "示例项目已生成：材料、专家意见、优化与报告都是现成的" : "示例项目已存在，直接打开");
+    toast(r.note || "已打开示例，请查看项目内的模拟记录。");
     location.hash = `#/proj/${r.project_id}/home`;
   } catch (e) {
     toast(errText(e), true);
@@ -418,7 +476,11 @@ async function archive(id) { await api("POST", `/projects/${id}/archive`); toast
 async function unarchive(id) { await api("POST", `/projects/${id}/unarchive`); toast("已恢复"); route(); }
 
 /* ---------------- 项目页头与六步流程条（§4.2） ---------------- */
+function isSeededDemo(p) {
+  return p?.name?.startsWith("示例：") && p.description?.startsWith("内置演示项目：");
+}
 async function pageProject(page) {
+  const target = location.hash;
   const p = await api("GET", `/projects/${state.pid}`);
   const head = `<div class="flex" style="align-items:baseline">
       <div style="flex:1"><h1>${esc(p.name)}</h1>
@@ -426,19 +488,35 @@ async function pageProject(page) {
       ${p.status === "archived" ? pill("已归档", "warn") : ""}
       ${esc(p.contract.evaluation_unit || "")}</p></div>
       <div style="flex:0"><a class="small" href="#/projects">← 返回项目列表</a></div></div>`
-    + (p.name.startsWith("示例：")
-      ? `<div class="card demo-banner"><b>这是一个演示项目</b>：<span class="small">所有数据由内置模拟供应商生成，均为演示性质。
-        材料是现成的、优化已跑完、报告已生成——随便点开每一步看懂流程，然后用「新建项目」换成你的真实材料。</span></div>`
+    + (isSeededDemo(p)
+      ? `<div class="card demo-banner"><b>这是一个演示项目</b>：<span class="small">内置材料和模拟运行仅供熟悉流程，不证明真实业务改善。
+        旧记录不替代当前标准；如要重新运行，请先完成当前步骤。</span></div>`
       : "");
   const fn = PAGES[page];
   if (!fn) { setMain(head + `<div class="card empty">页面不存在：<b>${esc(page)}</b>。请从左侧菜单选择。</div>`); return; }
-  const body = await fn(p);
+  const inspection = await TaskInspector.read(p.id,page);
+  if (p.id!==state.pid || target!==location.hash) return;
+  const body = await fn(p,inspection);
+  if (p.id!==state.pid || target!==location.hash) return;
+  // Keep only sibling edits on an in-place refresh. Nothing is written to
+  // storage, carried across projects, or applied to a new rubric revision.
+  const restore = page === 'evaluate' ? captureEvaluationDrafts() : null;
   setMain(head + body);
+  TaskInspector.mount(p,page,inspection);
+  restore?.();
 }
 async function getProgress(pid) { return api("GET", `/projects/${pid}/progress`); }
 function stepBar(progress, pid) {
   return `<div class="steps">` + FLOW_STEPS.map(s => {
     const st = progress.steps.find(x => x.key === s.key) || {};
+    if (s.key === 'verify' && st.done && !progress.report_id) {
+      const status = progress.decision || progress.has_eligible_candidates ? '本轮跳过，未验证' : '无待验证改写，不适用';
+      return `<a class="step skipped" href="#/proj/${pid}/verify" title="${esc(st.explain || status)}"><span class="mark">－</span>${esc(s.name)}（${status}）</a>`;
+    }
+    if (isSeededDemo(progress.project) && st.done && !progress.steps.find(x => x.key === 'confirm_eval')?.done &&
+        ['baseline','optimize','verify','decide'].includes(s.key)) {
+      return `<a class="step" href="#/proj/${pid}/${s.page}"><span class="mark">○</span>${esc(s.name)}（演示记录）</a>`;
+    }
     const mark = st.done ? "✓" : (progress.current === s.key ? "●" : "○");
     const cls = st.done ? "done" : (progress.current === s.key ? "cur" : "");
     return `<a class="step ${cls}" href="#/proj/${pid}/${s.page}" title="${esc(st.why || "")}"><span class="mark">${mark}</span>${esc(s.name)}</a>`;
@@ -459,9 +537,13 @@ function flowIntro(what, provide, then) {
 /* ---------------- 项目主页（§4.2） ---------------- */
 PAGES.home = async (p) => {
   const prog = await getProgress(p.id);
+  const demo = isSeededDemo(p) && prog.report_id && !prog.active_task
+    ? await api("GET", `/reports/${prog.report_id}`).catch(()=>null) : null;
+  const showDemo = demo && demo.project_id===p.id && demo.run_id===prog.run_id &&
+    demo.id===prog.report_id && demo.evidence_grade==='demo';
   api("GET", `/projects/${p.id}/readiness`).then(d => {
     const el = document.getElementById("actions-block");
-    if (!el) return;
+    if (!el || p.id!==state.pid || !location.hash.endsWith('/home')) return;
     el.innerHTML = (d.actions || []).map(a => `<div class="check">
       <span class="dot" style="color:${a.status === "可做" ? "var(--ok)" : "var(--warn)"}">${a.status === "可做" ? "✓" : "○"}</span>
       <span style="flex:1"><b>${esc(a.action)}</b>——${esc(a.status)}
@@ -476,8 +558,13 @@ PAGES.home = async (p) => {
     p.contract.goal ? "优化目标已填写" : ""].filter(Boolean).join("；") || "暂无材料";
   return `
   ${stepBar(prog, p.id)}
-  <div class="card focus">
-    <div class="muted small">现在需要你做的事</div>
+  ${showDemo ? `<div class="card focus">
+    <h2>先看一次模拟优化的结果</h2>
+    <p>这份历史报告只读。你可以核对原版、候选、判定依据和考题消耗，不必重新准备材料。</p>
+    <a id="demo-result" href="#/proj/${p.id}/report/${demo.id}">查看演示结果 →</a>
+    </div>` : ''}
+  <div class="card ${showDemo ? '' : 'focus'}">
+    <div class="muted small">${showDemo ? '如果要用当前标准重跑' : '现在需要你做的事'}</div>
     <h2 style="margin:4px 0">${esc(prog.next_action)}</h2>
     <div class="muted small">为什么要做</div>
     <div>${esc(cur.why)}</div>
@@ -487,7 +574,7 @@ PAGES.home = async (p) => {
     <div class="small">${esc(materials)}</div>
     <div style="margin-top:12px"><a href="#/proj/${p.id}/${page}"><button>${esc(cur.action)} →</button></a>
     ${cur.key === "optimize" ? `<a href="#/proj/${p.id}/runs"><button class="grey">查看优化进度</button></a>` : ""}
-    ${cur.key === "verify" && prog.steps[4].done && cur.action !== "查看结果报告" ? `<a href="#/proj/${p.id}/verify"><button class="grey">查看结果报告</button></a>` : ""}</div>
+    ${cur.key === "verify" && prog.report_id && cur.action !== "查看结果报告" ? `<a href="#/proj/${p.id}/verify"><button class="grey">查看结果报告</button></a>` : ""}</div>
   </div>
   <div class="card">
     <b>辅助入口</b>
@@ -552,7 +639,9 @@ async function saveGoal() {
   try {
     await api("PUT", `/projects/${state.pid}/goal`, { goal: document.getElementById("mat-goal").value });
     const progress = await getProgress(state.pid);
-    document.getElementById("goal-status").textContent = progress.goal_confirmation_required
+    const inspection = await TaskInspector.read(state.pid,"evaluate");
+    document.getElementById("goal-status").textContent = inspection.draft || (inspection.active && !inspection.active.current)
+      ? '目标已保存；请到第二步核对任务与业务规则' : progress.goal_confirmation_required
       ? '目标已保存；请到第二步确认并发布新协议' : '已保存 ✓';
     toast(progress.goal_confirmation_required ? '目标已变化，请确认新协议后开始新一轮' : '优化目标已保存');
   } catch(error) { toast(errText(error),true); }
@@ -619,43 +708,50 @@ async function importCommit() {
   toast(`导入完成：本批有效 ${r.valid} 条已进入案例库`);
   route();
 }
+function sourceLabel(items) {
+  const names = [...new Set(items.filter(it=>it.source_assured).map(it=>it.source_group_id))];
+  if (items.some(it=>!it.source_assured)) names.push("来源待核对");
+  let label = names.join(" / ");
+  if (items.some(it=>!it.origin_declared)) label += " · 未声明材料类型";
+  if (items.some(it=>it.origin === "synthetic")) label += " · 合成";
+  return label;
+}
+function sourceChoices(items) {
+  return Object.values(Object.groupBy(items, item=>item.effective_group)).map(group=>
+    `<label><input type="checkbox" class="exam-source" value="${esc(JSON.stringify(group.map(item=>item.id)))}">${esc(sourceLabel(group))}（${group.length} 份，抽验 1 份）</label>`
+  ).join("") || "<p>没有未消费的封存来源，请补充新来源并冻结。</p>";
+}
 async function freezeManifest() {
   try {
     const pid = state.pid;
-    const listing = await api("GET", `/projects/${pid}/items?size=200`);
-    const items = listing.items || [];
-    if (!items.length) { toast("请先导入至少 2 条案例，再锁定分组（每条案例默认各自成组）", true); return; }
-    // 按来源分组；未分配的组给出“练习/考题”自动划分建议，经确认后写入
-    const groups = {};
-    for (const it of items) (groups[it.source_group_id] = groups[it.source_group_id] || []).push(it);
-    const gids = Object.keys(groups).sort();
-    const unassigned = gids.filter(g => groups[g].some(i => i.split === "unassigned"));
-    if (gids.length < 2) {
-      toast(`目前只有 ${gids.length} 个来源分组。考题（封存测试）至少需要 1 个与练习案例不同的来源，` +
-        "请再导入至少 1 条案例后再锁定。", true);
-      return;
+    // Use the same connected components as exam binding, not the first page
+    // of case IDs. Existing manual assignments must never be overwritten.
+    const listing = await api("GET", `/projects/${pid}/group-plan`);
+    const groups = Object.values(Object.groupBy(listing.items, it=>it.effective_group));
+    if (!groups.length) return toast("请先导入并核对来源。已经用过的考题不能重复使用。", true);
+    const plan = {dev: [], select: [], sealed_test: []}, pending = [];
+    for (const group of groups) {
+      const assigned = [...new Set(group.filter(it=>it.split !== "unassigned").map(it=>it.split))];
+      if (assigned.length > 1) throw new Error(`${sourceLabel(group)} 的同源或重复材料用途冲突，请先调整到同一集合。`);
+      if (group.every(it=>it.split !== "unassigned")) continue;
+      if (assigned.length) plan[assigned[0]].push(group);
+      else pending.push(group);
     }
-    let plan = null;
-    if (unassigned.length) {
-      const nSeal = Math.max(1, Math.floor(unassigned.length / 3));
-      plan = { dev: unassigned.slice(0, unassigned.length - nSeal), sealed: unassigned.slice(unassigned.length - nSeal) };
-      const msg = "锁定前需要把案例分成两组角色：\n\n" +
-        "· 练习案例（开发集）：优化过程中反复使用；\n" +
-        "· 考题（封存测试集）：优化期间系统接触不到，最后用来独立验证。\n\n" +
-        `检测到 ${unassigned.length} 个来源分组未分配。建议自动划分：\n` +
-        `· 练习 ${plan.dev.length} 组（${plan.dev.join("、")}）\n` +
-        `· 考题 ${plan.sealed.length} 组（${plan.sealed.join("、")}）\n\n` +
-        "采用建议并锁定？（也可先到「高级功能 → 案例与数据」手动调整）";
-      const okGo = await uiConfirm({ title: "锁定案例分组", tone: "ask",
-        okText: "采用建议并锁定", message: msg });
-      if (!okGo) return;
-      for (const g of plan.dev) {
-        await api("POST", `/projects/${pid}/split`,
-          { case_ids: groups[g].map(i => i.id), split: "dev" });
-      }
-      for (const g of plan.sealed) {
-        await api("POST", `/projects/${pid}/split`,
-          { case_ids: groups[g].map(i => i.id), split: "sealed_test" });
+    // Unconfirmed sources are usable for practice only in automatic plans.
+    const assured = pending.filter(g=>g.every(it=>it.source_assured));
+    const nSeal = Math.min(Math.max(0, groups.length-1), Math.max(1, Math.floor(assured.length/3)));
+    const selected = new Set(assured.slice(Math.max(0, assured.length-nSeal)));
+    for (const group of pending) plan[selected.has(group) ? "sealed_test" : "dev"].push(group);
+    if (Object.values(plan).some(value=>value.length)) {
+      const summary = [["dev","练习"],["select","比较"],["sealed_test","封存"]].filter(([key])=>plan[key].length)
+        .map(([key,label])=>`${label} ${plan[key].length} 组：${plan[key].map(sourceLabel).join("、")}`);
+      const okGo = await uiConfirm({title:"锁定案例分组", tone:"ask", okText:"采用建议并锁定",
+        message:["只为未分配的材料设置用途，同源或规范化后重复的输入整组处理。",...summary,
+          "来源未核对、未明确声明为真实的材料不能作为正式业务证据。封存后不能改组，是否继续？"].join("\n\n")});
+      if (!okGo || state.pid !== pid) return;
+      for (const [split, batches] of Object.entries(plan)) {
+        const ids = batches.flat().filter(it=>it.split === "unassigned").map(it=>it.id);
+        if (ids.length) await api("POST", `/projects/${pid}/split`, {case_ids:ids, split});
       }
     }
     const r = await api("POST", `/projects/${pid}/manifests/freeze`, { seed: 20260927 });
@@ -674,11 +770,31 @@ function fbStatusLabel(s) {
   return { pending: "待确认", confirmed_error: "已确认错误", preference: "偏好建议",
     unverified: "待核实", resolved: "已解决", retired: "已停用" }[s] || s;
 }
+function captureEvaluationDrafts() {
+  const drafts = [...document.querySelectorAll('#content-protocol, #workflow-cases')]
+    .filter(section => !section.dataset.saved)
+    .map(section => ({
+      id:section.id, scope:section.dataset.scope,
+      fields:[...section.querySelectorAll('input[id],select[id],textarea[id]')].map(el=>[el.id, el.value]),
+      open:[...section.querySelectorAll('details')].map(el=>el.open)
+    }));
+  return () => {
+    for (const draft of drafts) {
+      const section = document.getElementById(draft.id);
+      if (!section || !draft.scope || draft.scope !== section.dataset.scope) continue;
+      for (const [id,value] of draft.fields) {
+        const el = document.getElementById(id);
+        if (el && section.contains(el)) el.value = value;
+      }
+      section.querySelectorAll('details').forEach((el,i)=>el.open=!!draft.open[i]);
+    }
+  };
+}
 function contentProtocolForm(p, rubric) {
   const schema = rubric.schema, protocol = schema.task_protocol || {};
   const goalPending = !!window._contentProtocolDraft?.goalPending;
   const severe = (schema.severity_examples || []).map(rule => typeof rule === 'string' ? rule : rule.description || rule.text || '').join('\n');
-  return `<section class="card" id="content-protocol"><h2>约定这轮怎样算改好了</h2>
+  return `<section class="card" id="content-protocol" data-scope="${esc(JSON.stringify([p.id,rubric.id,rubric.hash,p.contract.goal_revision]))}"><h2>约定这轮怎样算改好了</h2>
     <p class="small muted">${schema.task_protocol ? '当前版本已使用统一内容评价协议。' : '当前版本使用历史均分口径。填写后，系统将按每项门槛检查，不能用其他高分抵消关键不合格。'} 保存会发布一个新标准版本；旧运行和旧报告保留原口径，不会追溯改变。</p>
     ${goalPending ? '<p id="tp-goal-changed" class="small">第一步的目标已变化。下方已带入新目标，请重新检查适用范围、门槛和底线后发布新版本。旧运行及报告不会改写。</p>' : ''}
     <label for="tp-goal">首先想改善什么</label><textarea id="tp-goal">${esc(goalPending ? p.contract.goal || '' : protocol.goal || p.contract.goal || '')}</textarea>
@@ -690,7 +806,7 @@ function contentProtocolForm(p, rubric) {
       <details class="small muted"><summary>查看这项的完整评分标准</summary>${[0,1,2,3].map(value=>`<p>${value}：${esc(dim.anchors?.[String(value)] || '未填写')}</p>`).join('')}</details>`).join('')}
     <label for="tp-severe">哪些错误绝不能被其他优点抵消（每行一条）</label><textarea id="tp-severe">${esc(severe)}</textarea>
     <details><summary>最终验证的判定计划</summary>
-      <p class="small muted">在看结果之前固定。数量下限不保证证明改善，仍须检查配对检验、未知评价和严重风险。</p>
+      <p class="small muted">先约定再验证。数量下限不是统计保证：首轮即使 5 组全部改善，双侧 p = 0.0625，仍达不到 0.025。首轮理论上至少需要 7 组全部改善才有机会，后续按实际轮次计算。</p>
       <label for="tp-gain">最小值得采用的可用率提升（百分点）</label><input id="tp-gain" type="number" min="0.01" max="100" step="any" value="${(protocol.min_gain ?? .05)*100}">
       <label for="tp-groups">独立来源数下限</label><input id="tp-groups" type="number" min="5" max="100000" step="1" value="${protocol.min_test_groups ?? 5}">
       <label for="tp-unknown">最多允许多少比例无法判断（%，上限20）</label><input id="tp-unknown" type="number" min="0" max="20" step="any" value="${(protocol.max_unknown_ratio ?? .2)*100}">
@@ -704,7 +820,7 @@ function contentProtocolForm(p, rubric) {
 function workflowCasesForm(p, total) {
   window._workflowCaseContract = {pid:p.id,contract:p.contract};
   const fields = (list,role) => list.map((field,index)=>`<label for="case-${role}-${index}">${esc(field.label || field.name)}${role === 'run' ? (field.required !== false ? '（运行时输入）' : '（可选运行时输入）') : '（只用于评价）'}</label><textarea id="case-${role}-${index}"></textarea>`).join('');
-  return `<section class="card" id="workflow-cases"><h2>准备真实例子，明确每份材料的用途</h2>
+  return `<section class="card" id="workflow-cases" data-scope="${esc(JSON.stringify([p.id,p.contract.runtime_fields,p.contract.evaluation_fields]))}"><h2>准备真实例子，明确每份材料的用途</h2>
     <p class="small muted">已有 ${total} 条材料。练习用于找问题和改写；比较只用于选候选；独立验证使用新的来源。已经参加练习、比较或验证的材料，换编号也不会变成新证据。</p>
     <label for="case-name">案例编号（可留空，系统只生成编号）</label><input id="case-name">
     <label for="case-source">来源编号（同一次业务事件请填同一个编号）</label><input id="case-source" placeholder="填写你能核对的业务来源编号，不要为同源材料换编号">
@@ -721,7 +837,11 @@ async function saveWorkflowCase() {
   const context = window._workflowCaseContract;
   if (!context || context.pid !== state.pid) return toast('任务已变化，请刷新',true);
   const button = document.getElementById('case-save');
-  button.disabled=true;
+  const section = button.closest('#workflow-cases');
+  const controls = [...section.querySelectorAll('input:enabled,textarea:enabled,select:enabled,button:enabled')];
+  const purpose = document.getElementById('case-purpose').value;
+  const current = () => section.isConnected && state.pid === context.pid && location.hash === `#/proj/${context.pid}/evaluate`;
+  controls.forEach(el=>el.disabled=true);
   let committed=false;
   try {
     const source = document.getElementById('case-source').value.trim();
@@ -730,13 +850,21 @@ async function saveWorkflowCase() {
     const id = document.getElementById('case-name').value.trim() || 'case_' + crypto.randomUUID();
     const item = {case_id:id,source_group_id:source,origin:document.getElementById('case-origin').value,
       runtime_input:collect(context.contract.runtime_fields,'run'),evaluation_only:collect(context.contract.evaluation_fields,'reference')};
-    const batch = await api('POST',`/projects/${state.pid}/imports/preview`,{fmt:'jsonl',content:JSON.stringify(item)});
+    const batch = await api('POST',`/projects/${context.pid}/imports/preview`,{fmt:'jsonl',content:JSON.stringify(item)});
+    if (!current()) return;
     if (batch.errors.length || batch.valid !== 1) throw new Error(batch.errors.map(error=>(error.reasons || [error.reason]).join('；')).join('；') || '材料不完整，请补齐输入');
-    await api('POST',`/projects/${state.pid}/imports/${batch.id}/commit`,{exclude_case_ids:[]});
+    await api('POST',`/projects/${context.pid}/imports/${batch.id}/commit`,{exclude_case_ids:[]});
     committed=true;
-    await api('POST',`/projects/${state.pid}/split`,{case_ids:[id],split:document.getElementById('case-purpose').value});
+    await api('POST',`/projects/${context.pid}/split`,{case_ids:[id],split:purpose});
+    if (!current()) return;
+    section.dataset.saved = 'true';
     toast('例子及用途已保存；确认本批来源后冻结即可用于运行'); route();
-  } catch(error) { toast((committed ? '原文已导入，但用途分配未完成，请到案例页处理：' : '') + errText(error),true); button.disabled=false; }
+  } catch(error) {
+    if (current()) {
+      toast((committed ? '原文已导入，但用途分配未完成，请到案例页处理：' : '') + errText(error),true);
+      controls.forEach(el=>el.disabled=false);
+    }
+  }
 }
 async function freezeWorkflowCases() {
   try { await api('POST',`/projects/${state.pid}/manifests/freeze`,{seed:20260927}); toast('材料用途已冻结；旧制品和使用历史保留'); route(); }
@@ -776,6 +904,8 @@ async function saveContentProtocol() {
     const created = await api('POST', `/projects/${state.pid}/rubrics`);
     await api('PUT', `/rubrics/${created.id}`, schema);
     await api('POST', `/rubrics/${created.id}/publish`);
+    if (!button.isConnected || draft.pid !== state.pid) return;
+    button.closest('#content-protocol').dataset.saved = 'true';
     toast('新协议和标准已发布；新运行会按这份协议执行，旧报告保留原口径');
     route();
   } catch (e) { toast(errText(e), true); button.disabled = false; }
@@ -789,8 +919,9 @@ PAGES.evaluate = async (p) => {
     api("GET", `/projects/${p.id}/rating_rules`),
     api("GET", `/projects/${p.id}/items?size=100`),
     api("GET", `/projects/${p.id}/expert_feedback/suggestions`).catch(() => null)]);
-  const pub = rs.rubrics.filter(r => r.status === "published").slice(-1)[0];
-  const protocolBase = pub || rs.rubrics.slice(-1)[0];
+  const contentRubrics = rs.rubrics.filter(r=>!r.schema.inspector_metric);
+  const pub = contentRubrics.filter(r => r.status === "published").slice(-1)[0];
+  const protocolBase = pub || contentRubrics.slice(-1)[0];
   window._contentProtocolDraft = protocolBase ? {pid:p.id, schema:JSON.parse(JSON.stringify(protocolBase.schema)),goalPending:prog.goal_confirmation_required,goalRevision:p.contract.goal_revision || 0} : null;
   const itemOpts = items.items.map(i => `<option value="${i.id}">${esc(i.case_id)}</option>`).join("");
   const fbRows = fbs.feedback.map(f => `
@@ -813,6 +944,8 @@ PAGES.evaluate = async (p) => {
     "先保存真实例子并冻结用途，再确认可用门槛和严重错误底线。已有专家意见可展开补充；标签和辅助评级不是开始的前置条件。",
     "生成一份运行摘要；确认无误后，就可以开始原始测评了。")}
   ${workflowCasesForm(p,items.total)}
+  <section id="task-inspector" class="card inspector" tabindex="-1" aria-label="任务与业务规则"></section>
+  <div id="content-standards">
   <div class="card">
     <b>为什么要做这一步</b>
     <p class="muted small">在修改前约定怎样判断改善，避免系统自行改变成功标准。系统根据材料生成可编辑建议，不要求你从零搭建评价体系。</p>
@@ -820,6 +953,7 @@ PAGES.evaluate = async (p) => {
       : pill("未发布", "warn") + ` <a class="small" href="#/proj/${p.id}/rubric"> 去创建并发布</a>`}
   </div>
   ${protocolBase ? contentProtocolForm(p, protocolBase) : `<div class="card"><h2>建立本任务的判断标准</h2><p>先生成可编辑的检查项草稿，再逐项确认含义、可用门槛和严重错误。创建草稿不调用模型、不代表标准已经确认。</p><button id="workflow-create-rubric" onclick="createWorkflowRubric()">创建检查项草稿</button></div>`}
+  </div>
   <details id="workflow-extra-evaluation"><summary>可选：专家意见与辅助检查（已有 ${fbs.feedback.length} 条意见）</summary>
   <div class="card">
     <b>专家意见 → 待确认检查项</b>
@@ -886,7 +1020,8 @@ PAGES.evaluate = async (p) => {
     </div>
     <div style="margin-top:10px">
       <a href="#/proj/${p.id}/materials"><button class="grey">返回材料</button></a>
-      <a href="#/proj/${p.id}/baseline"><button>开始原始测评 →</button></a>
+      <button id="ins-next" disabled>开始原始测评 →</button>
+      <span class="small" id="ins-next-note" role="status"></span>
     </div>
   </div>`;
 };
@@ -955,12 +1090,12 @@ function isBaselineRun(r) {
   const o = (r.snapshot && r.snapshot.optimization) || {};
   return o.strategy !== "gepa" && parseInt(o.max_rounds || o.max_candidates || 0) === 0;
 }
-PAGES.baseline = async (p) => {
+PAGES.baseline = async (p,inspection) => {
   const prog = await getProgress(p.id);
   const [runs, ps, rs] = await Promise.all([
     api("GET", `/projects/${p.id}/runs`), api("GET", `/projects/${p.id}/prompts`),
     api("GET", `/projects/${p.id}/rubrics`)]);
-  const baselineRuns = runs.runs.filter(r => isBaselineRun(r));
+  const baselineRuns = runs.runs.filter(r => isBaselineRun(r) && TaskInspector.runAllowed(inspection,r));
   const latest = baselineRuns.find(r => r.state === "completed");
   const pvOpts = ps.prompts.map(v =>
     `<option value="${v.id}">${esc(v.name)} v${v.version_no}（${esc(originLabel(v.origin))}）</option>`).join("") ||
@@ -988,13 +1123,14 @@ PAGES.baseline = async (p) => {
   ${flowIntro("先测现状：用你确认的标准，把现在的提示词完整测一遍，看清它差在哪。",
     "选好基线提示词和评价标准（都会自动带出），点“运行原始测评”。内置演示供应商几秒出结果。",
     "得到一份问题清单和每条问题的证据；确认这些问题确实是你想解决的，再开始自动优化。")}
+  ${TaskInspector.gate(p,inspection)}
   <div class="card">
     <b>为什么做原始测评</b>
     <p class="muted small">建立优化起点，确认系统发现的问题确实是你要解决的问题。导入的历史输出只有来源与配置满足比较要求时才能用于正式前后对照；否则用于诊断，必要时重新生成可比输出。</p>
     <div class="flex">
       <div><label>基线提示词版本</label><select id="bl-prompt">${pvOpts}</select></div>
       <div><label>评价标准（已发布）</label><select id="bl-rubric">${rubOpts}</select></div>
-      <div style="flex:0"><label> </label><button onclick="startBaselineRun()"
+      <div style="flex:0"><label> </label><button data-new-run onclick="startBaselineRun()"
         title="把当前提示词在开发案例上完整测一遍">运行原始测评</button></div>
     </div>
   </div>
@@ -1004,7 +1140,7 @@ PAGES.baseline = async (p) => {
     ${latest ? `<div class="kv">
       <div>原版${runMetricLabel(latest)}</div><div>${runMetricValue(latest, latest.baseline_score)}</div>
       <div>运行</div><div class="small"><a href="#/proj/${p.id}/run/${latest.id}">${esc(latest.id)}</a>
-      （可独立访问，刷新后仍是对应运行）</div></div>${problemsHtml}`
+      （可独立访问，刷新后仍是对应运行）</div></div>${TaskInspector.metricSummary("原版诊断",latest.baseline_metric_summary)}${problemsHtml}`
       : `<p class="muted small">尚未运行原始测评。点击上方“运行原始测评”：系统按已确认的评价方案测评原始提示词。</p>`}
   </div>
   <div class="card">
@@ -1057,6 +1193,9 @@ async function persistExecutionSettings() {
   }
   for(const key of ['total_limit','search_limit','acceptance_limit']) config.budget[key]=document.getElementById(`exec-${key}`).value;
   const saved=await api('PUT',`/projects/${state.pid}/execution-settings`,{config,context_hash:current.context_hash});
+  if (state.pid !== current.pid || current !== window._executionSettings || !document.getElementById('exec-status')) {
+    throw new Error('项目或页面已切换，未启动新运行。');
+  }
   window._executionSettings={...current,...saved};
   document.getElementById('exec-status').textContent='已保存；新运行将按以上配置执行';
   return saved.config;
@@ -1065,64 +1204,107 @@ async function saveExecutionSettings() {
   try { await persistExecutionSettings(); toast('运行设置已保存，不会调用模型'); }
   catch(error) { toast(errText(error),true); }
 }
-async function startRunCommon(opt) {
-  const progress = await api('GET', `/projects/${state.pid}/progress`);
+// Keep a lost-response key for the same draft only. A retry must not
+// accidentally buy a second run.
+const startingRuns = new Set(), uncertainStarts = new Map();
+async function submitRunOnce(launch) {
+  const pid = state.pid, route = location.hash;
+  if (startingRuns.has(pid)) throw new Error("本项目正在提交，请勿重复点击。");
+  const current = () => {
+    if (state.pid !== pid || location.hash !== route) throw new Error("页面已切换，请在原项目查看任务状态。");
+  };
+  startingRuns.add(pid);
+  try { return await launch(pid, current); }
+  finally { startingRuns.delete(pid); }
+}
+async function createRunRequest(pid, draft, current) {
+  current();
+  const previous = uncertainStarts.get(pid), payload = JSON.stringify(draft);
+  const key = previous?.payload === payload ? previous.key :
+    "ui-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  uncertainStarts.set(pid, {payload, key});
+  const result = await api("POST", `/projects/${pid}/runs`, draft, {"Idempotency-Key":key});
+  uncertainStarts.delete(pid);
+  current();
+  return result;
+}
+function startRunCommon(opt) {
+  return submitRunOnce((pid, current) => prepareRun(opt, pid, current));
+}
+async function prepareRun(opt, pid, current) {
+  const progress = await api('GET', `/projects/${pid}/progress`);
+  current();
   if (progress.active_task) {
-    location.hash = `#/proj/${state.pid}/${progress.next_page}`;
+    location.hash = `#/proj/${pid}/${progress.next_page}`;
     return {...await api('GET', `/runs/${progress.active_task.run_id}`), reused_active_task:true};
   }
+  TaskInspector.canStart(pid);
   const [ps, rs, mans] = await Promise.all([
-    api("GET", `/projects/${state.pid}/prompts`),
-    api("GET", `/projects/${state.pid}/rubrics`),
-    api("GET", `/projects/${state.pid}/manifests`)]);
+    api("GET", `/projects/${pid}/prompts`),
+    api("GET", `/projects/${pid}/rubrics`),
+    api("GET", `/projects/${pid}/manifests`)]);
+  current();
   const pvEl = document.getElementById("bl-prompt") || document.getElementById("ex-pv");
   const rubEl = document.getElementById("bl-rubric") || document.getElementById("ex-rubric");
   const baseline = (pvEl && pvEl.value) || (ps.prompts[ps.prompts.length - 1] || {}).id;
   const rubric = (rubEl && rubEl.value) ||
     ((rs.rubrics.filter(r => r.status === "published").slice(-1)[0]) || {}).id;
   if (!baseline || !rubric) { throw new Error("需要先准备提示词并发布评价标准（第二步）"); }
-  let devIds = window._devIds;
-  if (!devIds || !devIds.length) {
-    devIds = (await api("GET", `/projects/${state.pid}/items?split=dev&size=100`)).items.map(i => i.id);
-  }
+  // The advanced page can still have an older project's list in memory.
+  const dev = await api("GET", `/projects/${pid}/items?split=dev&size=100`);
+  current();
+  const devIds = dev.items.map(i=>i.id);
   if (!devIds.length) { throw new Error("需要先导入案例并分配到开发集（dev）"); }
   let selectIds = [];
   const selectionControl = document.getElementById("op-selection");
   if (selectionControl && selectionControl.value === "required") {
-    const selection = await api("GET", `/projects/${state.pid}/items?split=select&size=100`);
+    const selection = await api("GET", `/projects/${pid}/items?split=select&size=100`);
+    current();
     selectIds = selection.items.map(i => i.id);
-    if (!selectIds.length) throw new Error("请先在案例页准备独立选择案例；选择案例不参与改写，仅用于决定保留候选。");
+    if (!selectIds.length) {
+      selectionControl.focus();
+      throw new Error(opt.strategy === 'gepa' ? "GEPA 必须补充独立选择案例才能开始。"
+        : "请补充独立选择案例，或将“候选选择依据”改为“仅开发案例探索”。");
+    }
     if (selection.total > selectIds.length) throw new Error("选择案例超过当前界面可加载数量，请在实验配置中明确指定完整选择列表。");
   }
+  const finalSource = document.getElementById("op-final-eval")?.value || "human";
+  const judge = finalSource === "model" ? document.getElementById("op-judge")?.value : null;
+  if (finalSource === "model" && !judge) throw new Error("请选择已校准、已通过严重风险审计的评价器，或改用人工盲评。");
+  TaskInspector.canStart(pid);
   const execution=await persistExecutionSettings();
   const draft = {
-    mode: "explore", prompt: { baseline_id: baseline }, rubric_id: rubric, judge_id: null,
+    mode: "explore", prompt: { baseline_id: baseline }, rubric_id: rubric, judge_id: judge,
     manifest_id: (mans.manifests[0] || {}).id || "",
     data: { dev_item_ids: devIds, select_item_ids: selectIds },
     models: execution.models,
     optimization: opt,
-    acceptance: { evaluation_source: document.getElementById("op-final-eval")?.value || "model" },
+    acceptance: { evaluation_source: finalSource },
     budget: execution.budget,
   };
-  const r = await api("POST", `/projects/${state.pid}/runs`, draft,
-    { "Idempotency-Key": "ui-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8) });
-  return r;
+  return createRunRequest(pid, TaskInspector.bindRun(pid,draft), current);
 }
 
 /* ---------------- 第四步：自动优化（§8） ---------------- */
-PAGES.optimize = async (p) => {
+PAGES.optimize = async (p,inspection) => {
   const prog = await getProgress(p.id);
-  const [ps, rs] = await Promise.all([
+  const [ps, rs, js, plan] = await Promise.all([
     api("GET", `/projects/${p.id}/prompts`),
-    api("GET", `/projects/${p.id}/rubrics`)]);
+    api("GET", `/projects/${p.id}/rubrics`), api("GET", `/projects/${p.id}/judges`),
+    api("GET", `/projects/${p.id}/group-plan`).catch(()=>null)]);
+  const nSelect = plan?.items.filter(i=>i.split==='select').length;
+  const nDev = plan?.items.filter(i=>i.split==='dev').length;
+  const judges = js.judges.filter(j => j.status === 'audited' && j.metrics?.admission?.eligible === true
+    && j.metrics.admission.severe_admission === true && j.metrics.severity_audit?.audit_id);
   const pubRub = rs.rubrics.filter(r => r.status === "published").sort((a,b)=>b.version_no-a.version_no);
   const pvOpts = ps.prompts.map(v => `<option value="${v.id}">${esc(v.name)} v${v.version_no}（${esc(originLabel(v.origin))}）</option>`).join("");
   const rubOpts = pubRub.map(r => `<option value="${r.id}">v${r.version_no}（已发布）</option>`).join("");
   return `
   ${stepBar(prog, p.id)}
   ${flowIntro(`系统自动“改一点 → 测一遍”反复尝试，只保留真的变好的版本（${term("候选")}）。`,
-    "设置轮数上限等参数——默认值就能开始；可选“人工参与”模式（每轮停下等你确认）。",
+    "默认使用独立选择案例来比较版本。只有练习案例时，可在“候选选择依据”中主动改为“仅开发案例探索”；GEPA 必须另备选择案例。",
     "每一轮都有记录：为什么改、改了什么、效果如何、为什么保留或淘汰；结束后锁定一个待验证版本。")}
+  ${TaskInspector.gate(p,inspection)}
   <div class="card">
     <b>启动自动优化</b>
     <p class="muted small">系统按“查看失败案例 → 提出修改假设 → 修改提示词 → 重新测评 → 比较并保留版本”循环执行；
@@ -1130,8 +1312,10 @@ PAGES.optimize = async (p) => {
     <div class="grid2">
       <div><label>基线提示词版本</label><select id="ex-pv">${pvOpts}</select></div>
       <div><label>评价标准（已发布）</label><select id="ex-rubric">${rubOpts}</select></div>
-      <div><label>优化轮数上限</label><input id="op-rounds" type="number" value="3"></div>
-      <div><label>连续无改善停止（轮）</label><input id="op-stall" type="number" value="2"></div>
+      <div><label for="op-rounds">优化轮数上限</label><input id="op-rounds" type="number" min="1" max="10000" value="3"></div>
+      <div hidden><label for="op-gepa-rounds">GEPA 迭代上限（轮）</label><input id="op-gepa-rounds" type="number" min="1" max="10000" value="3" disabled>
+        <p class="muted small">未产生候选也算一轮。连续无改善指完整可评的选择集平均分未提高。</p></div>
+      <div><label>连续无改善停止（轮）</label><input id="op-stall" type="number" min="1" max="10000" value="2"></div>
       <div><label>最小改善阈值</label><input id="op-delta" type="number" step="0.01" value="0.05"></div>
       <div><label>提示词长度上限（字）</label><input id="op-len" type="number" value="4000"></div>
       <div><label>开发集抽样</label><input id="op-sample" type="number" value="8"></div>
@@ -1140,29 +1324,106 @@ PAGES.optimize = async (p) => {
         <option value="single">单次反思改写</option>
         <option value="gepa">GEPA 前沿搜索（可选扩展）</option></select>
         <p class="muted small">GEPA只优化提示词正文，须安装锁定版本并准备独立select案例；安装说明见 README。</p></div>
-      <div><label>GEPA评价调用上限（每个案例一次生成+评价）</label><input id="op-gepa-calls" type="number" min="1" max="10000" value="40" disabled></div>
-      <div><label>候选选择依据</label><select id="op-selection"><option value="required">独立选择案例（推荐）</option><option value="explore">仅开发案例探索，结果只供参考</option></select>
+      <div hidden><label for="op-gepa-calls">GEPA 案例评价上限（次）</label><input id="op-gepa-calls" type="number" min="1" max="10000" value="40" disabled>
+        <p class="muted small">这不是模型请求数。最低为选择案例数 × 2 + 2。默认每批 3 条，首轮额度紧时预先改为 1 或 2 条；不拆开配对或选择集。生成、改写和完整复核另受模型请求与费用预算限制。</p></div>
+      <div><label for="op-selection">候选选择依据</label><select id="op-selection" aria-describedby="op-selection-note" onchange="updateSelectionNote()"><option value="required">独立选择案例（推荐）</option><option value="explore">仅开发案例探索，结果只供参考</option></select>
+      <p id="op-selection-note" role="status" class="small" data-dev="${nDev ?? ''}" data-select="${nSelect ?? ''}">${esc(selectionNote(nDev,nSelect,false,false))}</p>
+      <a class="small" href="#/proj/${p.id}/evaluate">补充例子并冻结用途</a>
       <p class="muted small">选择案例按运行前的固定列表比较，不进入改写证据。选择表现用于搜索取舍，最终仍须新的封存考题验证。</p></div>
       <div><label>人工参与模式</label><select id="op-human"><option value="">自动连续执行</option>
         <option value="1">每轮等待人工评价</option></select><p class="muted small">GEPA目前连续搜索；预算暂停和主动停止仍可用。</p></div>
-      <div><label>独立考试的最终评价</label><select id="op-final-eval"><option value="human">人工逐侧盲评</option><option value="model">模型评价（须独立校准）</option></select>
-      <p class="muted small">运行启动前冻结。人工分别判断两侧是否可用及严重错误，不靠偏好代替质量；提交后不可修改。</p></div>
+      <div><label>独立考试的最终评价</label><select id="op-final-eval" onchange="document.getElementById('op-judge-field').hidden = this.value !== 'model'"><option value="human">人工逐侧盲评</option><option value="model" ${judges.length ? '' : 'disabled'}>模型评价（须独立校准）</option></select>
+      <div id="op-judge-field" hidden><label for="op-judge">最终评价器</label><select id="op-judge">
+        <option value="">请选择与评价标准和模型配置匹配的评价器</option>
+        ${judges.map(j => `<option value="${esc(j.id)}">评价器 v${j.version_no} · 标准 v${pubRub.find(r => r.id === j.rubric_id)?.version_no ?? '-'}</option>`).join('')}</select></div>
+      <p class="muted small">运行启动前冻结。人工逐侧判断可用性及严重错误，提交后不可修改。模拟模型或合成材料仅供试用。
+      ${judges.length ? '' : `尚无通过评分与严重风险审计的评价器。<a href="#/proj/${p.id}/judge">查看校准</a>`}</p></div>
     </div>
-    <div style="margin-top:10px"><button onclick="startOptimizeRun()">启动自动优化</button>
+    ${searchLimitFields("op")}
+    <div style="margin-top:10px"><fieldset id="op-selection-gate" style="border:0;padding:0;margin:0;display:inline" ${nDev===0 || nSelect===0 || nSelect>100 ? 'disabled' : ''}>
+    <button data-new-run onclick="startOptimizeRun()" aria-describedby="op-selection-note">启动自动优化</button></fieldset>
     <span class="muted small">按下方模型与预算启动；演示连接不花钱，真实接口可能产生费用。验收预留单独保护。</span></div>
   </div>
   ${await executionSettingsForm(p)}
   ${await renderRunList(p)}`;
 };
+function searchLimitFields(prefix) {
+  return `<details style="margin-top:10px"><summary>停止条件（可选）</summary>
+    <div class="grid2">
+      <div><label for="${prefix}-max-calls">搜索模型请求上限（次）</label>
+        <input id="${prefix}-max-calls" type="number" min="1" max="1000000" placeholder="不另设次数限制">
+        <p class="muted small">生成、评价、改写和重试合计。未确认请求也占一次，读取已有结果不重复计数。达到上限不能再派发，独立验收另计。</p></div>
+      <div><label for="${prefix}-timeout">搜索期限（秒）</label>
+        <input id="${prefix}-timeout" type="number" min="1" max="604800" placeholder="不另设时间限制">
+        <p class="muted small">从创建运行起计，包含暂停。到期不再派发，在途请求仍入账。</p></div>
+      <div><label for="${prefix}-target">目标分</label>
+        <input id="${prefix}-target" type="number" min="0" max="3" step="any" placeholder="不另设目标">
+        <p class="muted small" id="${prefix}-target-help">开发样本须全部可评且无严重错误。普通评分 0 到 3，内容协议按可用率 0 到 1。</p></div>
+    </div>
+    <p class="muted small">以上条件在启动后冻结。无论是否填写，都受已设的用量或金额预算约束。</p></details>`;
+}
+function searchModeFields(prefix, strategy) {
+  const gepa = strategy === "gepa";
+  const ordinary = document.getElementById(prefix === "op" ? "op-rounds" : "ex-cand");
+  ordinary.parentElement.hidden = gepa;
+  const rounds = document.getElementById(prefix + "-gepa-rounds");
+  rounds.parentElement.hidden = !gepa;
+  rounds.disabled = !gepa;
+  document.getElementById(prefix + "-gepa-calls").parentElement.hidden = !gepa;
+  const target = document.getElementById(prefix + "-target");
+  target.max = gepa ? "1" : "3";
+  document.getElementById(prefix + "-target-help").textContent = gepa
+    ? "GEPA 目标是完整可评、无严重错误的选择集平均搜索分（0 到 1）。达标只停止探索，候选仍须复核和独立验证。"
+    : "开发样本须全部可评且无严重错误。普通评分 0 到 3，内容协议按可用率 0 到 1。";
+}
+function collectSearchLimits(prefix, strategy) {
+  const options = {};
+  const number = (id, optional = false) => {
+    const el = document.getElementById(id);
+    if (optional && !el.value && !el.validity.badInput) return null;
+    if (!el.value || !el.checkValidity() || !Number.isFinite(el.valueAsNumber)) {
+      el.closest("details")?.setAttribute("open", "");
+      el.focus();
+      throw new Error("请检查" + el.parentElement.querySelector("label").textContent + "的数值范围。");
+    }
+    return el.valueAsNumber;
+  };
+  if (strategy === "gepa") {
+    options.gepa_max_metric_calls = number(prefix + "-gepa-calls");
+    options.max_rounds = number(prefix + "-gepa-rounds");
+  } else {
+    options.max_rounds = strategy === "single" ? 1 : number(prefix === "op" ? "op-rounds" : "ex-cand");
+  }
+  options.stall_rounds = number(prefix + "-stall");
+  for (const [key, id] of [["timeout_seconds", "-timeout"], ["max_model_calls", "-max-calls"], ["target_score", "-target"]]) {
+    const n = number(prefix + id, true);
+    if (n !== null) options[key] = n;
+  }
+  return options;
+}
+function searchUsageNote(r) {
+  const u = r.search_usage;
+  if (!u) return "";
+  const counts = u.model_calls_by_role || {};
+  const model = "搜索模型请求 " + u.model_calls + (u.max_model_calls ? "/" + u.max_model_calls : "")
+    + " 次（生成 " + counts.generation + "，评价 " + counts.evaluation + "，改写 " + counts.optimizer + "），含重试及未确认请求。";
+  const stop = { metric_budget: "剩余额度不足以开始下一整轮", selection_target: "已达选择集目标",
+    max_rounds: "达到迭代上限", stalled_no_gain: "选择集连续无改善", sdk_stop: "搜索引擎停止" };
+  const count = u.metric_calls_source === "legacy_events" ? "：历史日志已记录 " + u.metric_calls + " 次（总数未知）"
+    : u.metric_calls_source === "legacy_summary" ? "：旧版摘要记录 " + u.metric_calls + " 次"
+    : " " + (u.metric_calls ?? "未知") + "/" + u.metric_call_limit + " 次";
+  const metric = u.metric_call_limit == null ? "" : "GEPA 案例评价" + count
+    + (u.rounds == null ? "" : "，迭代 " + u.rounds + " 轮")
+    + (u.search_stop_reason ? "，" + (stop[u.search_stop_reason] || "已停止") : "") + "。";
+  return '<p class="small muted" data-search-usage>' + esc(metric + model) + '</p>';
+}
 async function startOptimizeRun() {
   try {
     const strategy = document.getElementById("op-strategy").value;
     const r = await startRunCommon({
       strategy,
-      max_rounds: strategy === "single" ? 1 : (+document.getElementById("op-rounds").value || 3),
-      gepa_max_metric_calls: +document.getElementById("op-gepa-calls").value || 40,
-      stall_rounds: +document.getElementById("op-stall").value || 2,
-      min_delta: +document.getElementById("op-delta").value || 0.05,
+      ...collectSearchLimits("op", strategy),
+      min_delta: +document.getElementById("op-delta").value,
       length_limit_chars: +document.getElementById("op-len").value || 4000,
       dev_sample_size: +document.getElementById("op-sample").value || 8,
       human_in_loop: !!document.getElementById("op-human").value,
@@ -1171,6 +1432,26 @@ async function startOptimizeRun() {
     if (r.reused_active_task) return;
     location.hash = `#/proj/${state.pid}/run/${r.id}`;
   } catch (e) { toast(errText(e), true); }
+}
+function selectionNote(dev,count,explore,gepa) {
+  if (dev == null || count == null) return '案例数量暂不可用，启动时将重新核对。';
+  const prefix = `练习 ${dev} 条，独立选择 ${count} 条。`;
+  if (!dev) return prefix + '请先准备练习案例。';
+  if (explore && !gepa) return prefix + '只看练习表现，结果仅供探索，不能证明改善。';
+  if (!count) return prefix + (gepa ? 'GEPA 必须补充独立选择案例才能开始。'
+    : '默认模式暂不能开始。请补充独立选择案例，或主动选择“仅开发案例探索”。');
+  return prefix + (count>100 ? '请选择实验配置，明确完整的比较列表。' : '仅用于比较版本，不参与改写。');
+}
+function updateSelectionNote() {
+  const note = document.getElementById('op-selection-note');
+  if (!note || !note.dataset.dev) return;
+  const dev = Number(note.dataset.dev), count = Number(note.dataset.select);
+  const explore = document.getElementById('op-selection').value==='explore';
+  const gepa = document.getElementById('op-strategy').value==='gepa';
+  note.textContent = selectionNote(dev,count,explore,gepa);
+  // The inspector independently disables the inner button. An exploration
+  // choice may clear this fieldset's gate but never the inspector's gate.
+  document.getElementById('op-selection-gate').disabled = !dev || ((!explore || gepa) && (!count || count>100));
 }
 function updateOptimizationStrategy() {
   const strategy = document.getElementById("op-strategy").value;
@@ -1181,7 +1462,9 @@ function updateOptimizationStrategy() {
   const selection = document.getElementById("op-selection");
   if (strategy === "gepa") selection.value = "required";
   selection.disabled = strategy === "gepa";
+  updateSelectionNote();
   document.getElementById("op-gepa-calls").disabled = strategy !== "gepa";
+  searchModeFields("op", strategy);
   const human = document.getElementById("op-human");
   human.disabled = strategy === "gepa";
   if (strategy === "gepa") human.value = "";
@@ -1191,11 +1474,22 @@ function runStateLabel(s) {
     paused_interrupted: "已暂停，待核对或恢复",
     stopping: "停止中", completed: "已完成", failed: "失败", cancelled: "已取消" }[s] || s;
 }
+function runStageLabel(stage) {
+  const round = /^round_(\d+)$/.exec(stage);
+  return round ? `第 ${round[1]} 轮` : ({baseline:"原始测评",gepa_search:"GEPA 搜索",review:"等待复核",
+    queued:"排队",done:"已结束"})[stage] || (stage ? "详见事件日志" : "尚未开始");
+}
 function runStopLabel(s) {
-  return { candidate_found: "发现保留候选", no_improvement: "无提升（保留基线）", stalled_no_gain: "连续无改善",
+  return { no_change:"本轮无修改建议", candidate_found: "发现保留候选", no_improvement: "无提升（保留基线）", stalled_no_gain: "连续无改善",
+    search_call_limit: "已达搜索模型请求上限", search_timeout: "已达搜索期限",
     rewrite_stalled: "改写连续失败", target_reached: "达到目标", budget_exhausted: "预算耗尽",
-    gepa_candidate_found: "GEPA搜索找到通过门槛的候选",
+    gepa_candidate_found: "GEPA搜索找到通过门槛的候选", review_required: "人工意见与自动评价冲突，待复核",
     user_cancelled: "主动停止", service_interrupted: "服务中断，待恢复", call_result_unconfirmed: "调用结果未知，待核对" }[s] || (s || "-");
+}
+function runOutcome(r) {
+  if (isBaselineRun(r) && r.state==="completed" && ['no_improvement','no_change'].includes(r.stop_reason))
+    return "原版测评完成，未执行改写";
+  return runStopLabel(r.stop_reason);
 }
 async function renderRunList(p) {
   const runs = await api("GET", `/projects/${p.id}/runs`);
@@ -1206,7 +1500,7 @@ async function renderRunList(p) {
     const kept = (r.candidates || []).filter(c => c.decision === "kept").length;
     return `<tr><td class="small"><a href="#/proj/${p.id}/run/${r.id}">${esc(r.id)}</a></td>
     <td>${kind}</td><td>${pill(runStateLabel(r.state), r.state === "completed" ? "ok" : r.state === "failed" ? "bad" : "warn")}</td>
-    <td class="small">${esc(runStopLabel(r.stop_reason))}</td>
+    <td class="small">${esc(runOutcome(r))}</td>
     <td class="small">${kept} 保留 / ${(r.candidates || []).length} 候选</td>
     <td class="small">${esc(fmtTime(r.created_at))}</td></tr>`;
   }).join("");
@@ -1223,6 +1517,11 @@ PAGES.runs = async (p) => renderRunList(p);
 /* ---------------- 运行详情（独立可恢复路由 §8.4/§12） ---------------- */
 let _pollTimer = null;
 let _stateTimer = null;
+let runViewRevision = 0;
+function stopRunView() {
+  clearInterval(_pollTimer); clearInterval(_stateTimer);
+  return ++runViewRevision;
+}
 function budgetUnit(b) {
   return b.mode === "money" ? (Object.values(b.prices || {})[0]?.currency || "金额") : "token";
 }
@@ -1242,24 +1541,105 @@ function runMetricValue(r, value) {
   if (value == null) return '-';
   return r.snapshot?.task_protocol_binding ? (Number(value) * 100).toFixed(1) + '%' : Number(value).toFixed(3);
 }
+function editDiffText(diff) {
+  if (!diff?.edits?.length) return "正文无变化。";
+  const note = diff.granularity === "span" ? "大段改写按整块对照；不是最短字符编辑距离。\n" : "";
+  return note + diff.edits.map((e, i) => [
+    "变更 " + (i + 1),
+    e.removed ? "− 旧文第 " + (e.old_start + 1) + " 字起：" + e.removed : "",
+    e.added ? "＋ 新文第 " + (e.new_start + 1) + " 字起：" + e.added : ""
+  ].filter(Boolean).join("\n")).join("\n\n");
+}
+
+async function showCandidateDiff(button) {
+  const output = button.closest("details").querySelector("[data-diff-output]");
+  output.hidden = false;
+  output.textContent = "正在读取两个版本…";
+  button.disabled = true;
+  try {
+    const diff = await api("GET", "/prompts/" + encodeURIComponent(button.dataset.parent)
+      + "/diff?b_id=" + encodeURIComponent(button.dataset.child));
+    output.textContent = editDiffText(diff.body_diff);
+  } catch (error) {
+    output.textContent = "读取差分失败：" + errText(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function observedQuality(run, quality) {
+  if (quality?.quality_n == null) return "";
+  const counts = quality.state_counts || {};
+  return "可评价 " + Number(quality.quality_n) + " 条，" + runMetricLabel(run) + " " +
+    runMetricValue(run, quality.quality_score) + "；未知 " + Number(counts.unknown || 0) +
+    "，调用异常 " + Number(counts.provider_error || 0) + "，人工分歧 " + Number(counts.human_conflict || 0);
+}
+
+function candidateAudit(run, c) {
+  const a = c.revision_audit;
+  if (!a?.cost || !a?.changes) return "";
+  const cost = a.cost;
+  const copies = (cost.duplicated_frozen || []).map(row =>
+    esc(row.name || "冻结段") + "：" + Number(row.chars) + " 字 × " + Number(row.extra_copies));
+  const labels = {dev: "练习", selection: "选择", original_dev: "原版练习", original_selection: "原版选择",
+    parent_dev: "父版练习", parent_selection: "父版选择"};
+  const parts = Object.entries(a.behavior || {}).map(([name, p]) =>
+    '<div>' + esc(labels[name] || name) + "：可配对 " + Number(p.paired_n) + "/" + Number(p.total) +
+    (p.previously_correct ? "；原有正确保留 " + Number(p.preserved) + "/" + Number(p.previously_correct) : "；无既有正例") +
+    "；案例修复 " + p.fixed_ids.length + "，回退 " + p.regressed_ids.length + "，原可评价变未知 " +
+    p.unverified_ids.length + "，人工分歧 " + p.conflict_ids.length + "。</div>").join("");
+  const plan = (a.reflection_plan || []).map(m =>
+    '<li>案例 ' + esc(m.case_id) + "：" + esc(m.current_rule) + "。可能原因：" + esc(m.cause_hypothesis) +
+    "。最小修改：" + esc(m.minimal_edit) + "。应保留：" + esc(m.protect) + "。</li>").join("");
+  return '<details class="small" data-candidate-audit="' + esc(c.candidate_id) + '">' +
+    '<summary>查看修改与复测 · ' + esc(c.candidate_id) + " · v" + Number(a.parent_version) +
+    " → v" + Number(a.candidate_version) + " · " + (cost.delta_chars >= 0 ? "+" : "") +
+    Number(cost.delta_chars) + " 字" + (a.warnings?.length ? " · " + a.warnings.length + " 项提醒" : "") +
+    (c.prompt_version_id === run.current_best_pv ? " · 当前保留版" : "") + "</summary>" +
+    '<div class="out-text">' +
+    (a.warnings || []).map(w => '<div data-candidate-warning>' + esc(w) + "</div>").join("") +
+    (copies.length ? '<div>正文新增重复：' + copies.join("；") + "。</div>" : "") +
+    '<p><b>修改内容：</b>' + esc(a.change_summary || "未提供摘要，请查看正文差分。") +
+    '<br><b>修改假设：</b>' + esc(a.hypothesis || "未提供因果假设。") + "（未经因果验证）</p>" +
+    (plan ? "<ul>" + plan + "</ul>" : "") +
+    '<p>正文 ' + Number(cost.parent_chars) + " → " + Number(cost.candidate_chars) + " 字；" +
+    "连同冻结段与固定标记 " + Number(cost.template_chars_before) + " → " + Number(cost.template_chars_after) +
+    " 字。按变量替换前的模板计数，不是 Token 或实际费用。</p>" +
+    '<div class="muted">候选' + esc(observedQuality(run, c)) + "</div>" + parts +
+    '<p>仅核对明确的格式与冻结内容。自然语言是否偏离目标，仍需查看差分并独立验证。</p>' +
+    '<button class="grey" type="button" data-candidate-diff onclick="showCandidateDiff(this)" data-parent="' +
+    esc(a.parent_id) + '" data-child="' + esc(a.version_id) + '">查看正文差分</button>' +
+    '<pre data-diff-output hidden aria-live="polite"></pre></div></details>';
+}
+
 async function pageRunDetail(rid) {
-  clearInterval(_pollTimer); clearInterval(_stateTimer);
-  const [r] = await Promise.all([api("GET", `/runs/${rid}`)]);
+  const expected = `#/proj/${state.pid}/run/${rid}`;
+  if (location.hash!==expected) return;
+  const revision = stopRunView();
+  const current = ()=>location.hash===expected && runViewRevision===revision;
+  const r = await api("GET", `/runs/${rid}`);
+  if (!current()) return;
+  if (r.project_id !== state.pid) {
+    setMain('<div class="card">该运行不属于当前项目，请从本项目的运行列表打开。</div>');
+    return;
+  }
+  const usageCard = await usageReconciliationCard(rid, 'runs', !['cancelled','stopping','failed'].includes(r.state));
+  if (!current()) return;
   const strategy = (r.snapshot?.optimization || {}).strategy || "reflection";
   const strategyLabel = strategy === "gepa" ? "GEPA前沿搜索" :
     strategy === "single" ? "单次反思改写" : "反思式逐轮优化";
   const live = ["running", "waiting_human", "paused_budget", "paused_interrupted", "stopping", "queued"].includes(r.state);
-  const kept = (r.candidates || []).filter(c => c.decision === "kept");
-  const canLock = r.state === "completed" && !r.locked_candidate;
+  const needsReview = r.stop_reason === "review_required";
+  const canLock = r.state === "completed" && !r.locked_candidate && !needsReview;
   const candRows = (r.candidates || []).map(c => `
-    <tr><td class="small">${esc(c.candidate_id)}</td>
-    <td>${pill(c.decision === "kept" ? "保留" : c.decision === "retained_alt" ? "备选" : "淘汰",
+    <tr><td class="small" data-label="候选">${esc(c.candidate_id)}</td>
+    <td data-label="决定">${pill(c.decision === "kept" ? "保留" : c.decision === "retained_alt" ? "备选" : "淘汰",
         c.decision === "kept" ? "ok" : c.decision === "retained_alt" ? "brand" : "")}</td>
-    <td>${runMetricValue(r, c.score)}</td>
-    <td>${c.usable_rate != null ? (c.usable_rate * 100).toFixed(0) + "%" : ""}</td>
-    <td class="small">${c.regressions || 0} 回退 / ${c.severe || 0} 严重 / ${c.fixed_problems ? c.fixed_problems.length : 0} 修复</td>
-    <td class="small">${c.length || ""} 字</td>
-    <td class="small" style="white-space:normal">${esc(c.rationale || "")}
+    <td data-label="${esc(runMetricLabel(r))}">${runMetricValue(r, c.score)}</td>
+    <td data-label="可用率">${c.usable_rate != null ? (c.usable_rate * 100).toFixed(0) + "%" : ""}</td>
+    <td class="small" data-label="底线检查">回退 ${c.regressions ?? "–"} / 严重 ${c.severe ?? "–"}${c.fixed_problems?.length ? " / 已解决专家意见 " + c.fixed_problems.length : ""}</td>
+    <td class="small" data-label="长度">${c.length || ""} 字</td>
+    <td class="small" data-label="依据">${esc(c.rationale || "")}
       ${c.selection && c.selection.item_ids ? `<div class="muted small">固定比较案例 ${c.selection.item_ids.length} 条：${runMetricLabel(r)} ${runMetricValue(r, c.selection.baseline_score)} → ${runMetricValue(r, c.selection.candidate_score)}；${c.selection.passed ? "通过比较检查" : "未通过比较检查"}。这是搜索证据，尚需独立验证。</div>` : ""}</td>
     <td>${canLock && (c.decision === "kept" || c.decision === "retained_alt")
       ? `<button onclick="lockCand('${r.id}','${c.candidate_id}')">锁定为待验证</button>` : ""}</td></tr>`).join("");
@@ -1281,15 +1661,16 @@ async function pageRunDetail(rid) {
   <div class="flex" style="align-items:baseline"><div style="flex:1">
     <h1>运行 ${esc(r.id)}</h1>
     <p class="sub">${pill(runStateLabel(r.state), r.state === "completed" ? "ok" : r.state === "failed" ? "bad" : "warn")}
-    停止原因：${esc(runStopLabel(r.stop_reason))} ·
-    ${isBaselineRun(r) ? "原始测评" : strategyLabel} · 阶段 ${esc(r.stage || "-")}</p></div>
-    <div style="flex:0"><a class="small" href="#/proj/${state.pid}/optimize">← 返回运行列表</a></div></div>
-  ${r.state === "running" ? `<div class="card"><p class="muted small">正在执行${strategyLabel}${strategy === "gepa" ? `（评价调用上限 ${esc(r.snapshot.optimization.gepa_max_metric_calls || 40)}）` : `：第 ${r.round_no + 1} 轮`}。
+    ${r.state === "waiting_human" ? "等待原因" : "停止原因"}：${esc(r.stop_reason === "call_result_unconfirmed" &&
+      r.state === "paused_interrupted" && !r.reconciliation_required ? "已核对或授权，等待恢复" : runOutcome(r))} ·
+    ${isBaselineRun(r) ? "原始测评" : strategyLabel} · 阶段 ${esc(runStageLabel(r.stage))}</p></div>
+    <div style="flex:0"><a class="small" href="#/proj/${state.pid}/runs">← 返回运行列表</a></div></div>
+  ${r.state === "running" ? `<div class="card"><p class="muted small">正在执行${strategyLabel}${strategy === "gepa" ? `（案例评价上限 ${esc(r.snapshot.optimization.gepa_max_metric_calls || 40)} 次）` : `：第 ${r.round_no + 1} 轮`}。
     正在检查：原问题是否减少；其他判断是否退步；评分是否仍符合标准。未完成前不显示完成百分比。
     <b>运行结束后本页会自动刷新，无需手动操作。</b></p></div>` : ""}
   ${r.state === "waiting_human" ? `<div class="card focus"><b>等待人工参与</b>
-    <p class="muted small">本轮已完成，等待指定评价。离开页面不影响运行；确认评价后点击继续。</p>
-    <button onclick="continueRun('${r.id}')">继续优化 →</button></div>` : ""}
+    <p class="muted small">已保存第 ${r.round_no} 轮结果。只有点击继续才会进入下一轮，沿用本次冻结的材料、标准和意见。如需加入新意见，请停止本次优化后另建运行。</p>
+    <button onclick="continueRun('${r.id}',${r.revision})">继续优化 →</button></div>` : ""}
   ${r.state === "paused_budget" ? `<div class="card"><b>预算暂停</b>
     <p class="muted small">剩余额度不足以预留下一次调用。已完成输出和费用未知预留保留；明确增加额度后恢复，价格及模型配置保持冻结。</p>
     <div class="flex">
@@ -1298,47 +1679,59 @@ async function pageRunDetail(rid) {
       <div><label for="rb-accept">验收预留</label><input id="rb-accept" type="number" min="0" step="${r.budget.mode === 'money' ? 'any' : '1'}" value="${esc(r.budget.acceptance_limit)}"></div>
     </div>
     <button onclick="saveBudgetAndResume('${r.id}',${r.revision})">保存新额度并恢复</button></div>` : ""}
-  ${r.state === "paused_interrupted" ? `<div class="card"><b>${r.stop_reason === 'call_result_unconfirmed' ? '调用结果未知，等待核对' : '服务中断后等待恢复'}</b>
-    <p class="muted small">已保存的输出和候选保留。恢复会读取已确认结果；未确认旧调用需先核对，不会自动重发。</p>
-    <button onclick="resumeInterruptedRun('${r.id}')">继续已保存的运行</button></div>` : ""}
+  ${r.state === "paused_interrupted" ? `<div class="card"><b>${r.reconciliation_required ? '调用结果未知，等待核对' : '已暂停，等待继续'}</b>
+    <p class="muted small">已保存的输出和候选保留，不会自动重发。${r.reconciliation_required ? '请先在下方核对原始调用；未核实的费用仍保留预留。' : '恢复会复用已保存的结果。'}</p>
+    <button onclick="resumeInterruptedRun('${r.id}',${r.revision})" ${r.reconciliation_required ? 'disabled' : ''}>继续已保存的运行</button></div>` : ""}
+  ${r.state === "stopping" ? '<div class="card">已停止派发新请求，正在等待在途调用返回并记账。</div>' : ""}
+  ${r.state === "cancelled" && usageCard ? '<div class="card">运行已停止。仍有未核实的调用，费用预留继续保留，请在下方核对。</div>' : ""}
+  ${r.state === "failed" && r.error ? `<div class="card">${esc(r.error)}</div>` : ""}
   <div class="card">
     <b>基线与候选对比（指标与关键底线分别检查）</b>
+    ${searchUsageNote(r)}
+    ${needsReview ? '<p class="small">人工意见与自动评价存在分歧。请先复核材料与意见，再创建新运行；本轮不开放锁定或独立验收。</p>' : ''}
+    ${r.baseline_quality?.quality_n != null ? '<p class="small muted">原版' + esc(observedQuality(r, r.baseline_quality)) +
+      '。下方汇总分数和可用率使用全部尝试作分母，是保守搜索信号，不代表未知案例得零分。</p>' : ''}
+    ${TaskInspector.metricSummary("原版诊断",r.baseline_metric_summary)}
+    ${(r.candidates || []).map(c=>TaskInspector.metricSummary("候选 "+c.candidate_id,c.metric_summary)).join("")}
     ${r.snapshot?.task_protocol_binding ? `<p class="small muted">按已冻结内容协议评价：${esc(r.snapshot.task_protocol_binding.protocol.goal)}。低于任一可用门槛不能用其他高分补偿；未知保留单独状态，搜索中只使用保守占位信号。严重风险仍须独立核验。</p>` : ''}
     <div class="stat-hero">
       <div class="stat"><div class="k">基线${runMetricLabel(r)}</div>
-        <div class="v">${r.baseline_score != null && !(live && !Number(r.baseline_score))
-          ? runMetricValue(r, r.baseline_score) : (live ? "测评中…" : "-")}</div>
+        <div class="v">${r.baseline_measured
+          ? runMetricValue(r, r.baseline_score) : (r.state === "running" ? "测评中…" : "尚未完成")}</div>
         <div class="sub2">${live ? "完成后作为所有候选的比较起点" : "所有候选都与它比较"}</div></div>
       <div class="stat ${r.locked_candidate ? "" : "attention"}"><div class="k">待验证版本
         <span class="head-pill ${r.locked_candidate ? "ok" : ""}">${r.locked_candidate ? "已锁定" : "未锁定"}</span></div>
         <div class="v">${r.locked_candidate ? esc(r.locked_candidate) : canLock ? "尚未选择" : "未锁定"}</div>
-        <div class="sub2">${r.locked_candidate ? "可去「用新例子验证」做最终检验" : canLock ? "在下方锁定一个候选，或保留原版" : "完成运行后可锁定"}</div></div>
+        <div class="sub2">${r.locked_candidate ? "可去「用新例子验证」做最终检验" : needsReview ? "请先处理人工分歧" : canLock ? "在下方锁定一个候选，或保留原版" : "完成运行后可锁定"}</div></div>
       <div class="stat"><div class="k">账本用量 <span class="head-pill">本地记录</span></div>
         <div class="v small" style="font-size:13px;white-space:normal">${fmtLedger(r.budget)}</div></div>
     </div>
-    ${(r.candidates || []).length ? `<table class="cand-table" style="margin-top:8px"><tr><th>候选</th><th>决定</th><th>${runMetricLabel(r)}</th><th>可用率</th><th>底线检查</th><th>长度</th><th>依据</th><th></th></tr>${candRows}</table>`
+    ${(r.candidates || []).length ? `<table class="cand-table" style="margin-top:8px"><thead><tr><th>候选</th><th>决定</th><th>${runMetricLabel(r)}</th><th>可用率</th><th>底线检查</th><th>长度</th><th>依据</th><th aria-label="操作"></th></tr></thead><tbody>${candRows}</tbody></table>`
+      : isBaselineRun(r) ? `<p class="muted small">本次只测原版，不生成改写候选。请先核对原始结果，再决定是否自动优化。</p>`
       : `<p class="muted small">尚无候选${r.state === "completed" ? "：本轮没有产生值得保留的修改，保留基线为合法结果。" : ""}。</p>`}
+    ${(r.candidates || []).map(c => candidateAudit(r, c)).join("")}
     <div style="margin-top:8px">
       ${canLock ? `<button class="grey" onclick="lockCand('${r.id}','baseline')">不采用候选，保留原版</button>` : ""}
       ${r.locked_candidate && r.locked_candidate !== "baseline" ? `<a href="#/proj/${state.pid}/verify"><button>去用新例子验证 →</button></a>` : ""}
       ${r.locked_candidate === "baseline" ? `<span class="muted small">已保留原版。如需对新版本做验证，可在“用新例子验证”页选择。</span>` : ""}
-      ${r.state !== "completed" && r.state !== "cancelled" && r.state !== "failed" ?
+      ${live && r.state !== "stopping" ?
         `<button class="danger" onclick="cancelRun('${r.id}',${r.revision})">停止优化（保留已完成结果）</button>` : ""}
       <details class="small"><summary>事件流与日志（默认折叠）</summary><pre id="ev-out" class="small">加载中…</pre></details>
     </div>
   </div>
   ${roundCards || ""}
   ${acceptanceTaskCard(r)}
-  ${await usageReconciliationCard(rid)}`);
-  pollEvents(rid, 0);
-  if (r.state === "running") _pollTimer = setInterval(() => pollEvents(rid, window._evCursor || 0), 2500);
+  ${usageCard}`);
+  pollEvents(rid, 0, current);
+  if (r.state === "running") _pollTimer = setInterval(() => pollEvents(rid, window._evCursor || 0, current), 2500);
   if (live) {
     // 运行态下轮询运行本身：状态一变（完成/失败/暂停/等待人工）立即整页刷新，避免用户面对滞后页面
     let lastState = r.state;
     _stateTimer = setInterval(async () => {
       try {
         const cur = await api("GET", `/runs/${rid}`);
-        if (cur.state !== lastState) {
+        if (current() && (cur.state !== lastState || cur.revision !== r.revision ||
+            cur.reconciliation_required !== r.reconciliation_required)) {
           clearInterval(_stateTimer); clearInterval(_pollTimer);
           pageRunDetail(rid);
         }
@@ -1346,7 +1739,7 @@ async function pageRunDetail(rid) {
     }, 2500);
   }
 }
-async function usageReconciliationCard(rid, namespace = 'runs') {
+async function usageReconciliationCard(rid, namespace = 'runs', allowRetry = true) {
   const result = await api("GET", `/${namespace}/${rid}/ledger/attempts`);
   const unknown = result.attempts.filter(row => ['usage_unknown', 'sent_unknown'].includes(row.status));
   if (!unknown.length) return '';
@@ -1364,7 +1757,7 @@ async function usageReconciliationCard(rid, namespace = 'runs') {
       <label>供应商记录依据</label><textarea id="usage-${row.attempt_id}-evidence"></textarea>
       ${row.status === 'sent_unknown' ? `<label><input id="usage-${row.attempt_id}-notaccepted" type="checkbox">供应商已明确确认未受理且无费用（仅超时不能勾选）</label>
       <button class="secondary" onclick="confirmNotAccepted('${rid}','${row.attempt_id}','${row.request_hash}','${namespace}')">确认未受理，释放原预留</button>` : ''}
-      ${row.status === 'sent_unknown' && !row.retry_authorization_json ? `<label><input id="usage-${row.attempt_id}-retry" type="checkbox">接受可能重复计费，授权一次新尝试；旧预留继续保留</label>
+      ${allowRetry && row.status === 'sent_unknown' && !row.retry_authorization_json ? `<label><input id="usage-${row.attempt_id}-retry" type="checkbox">接受可能重复计费，授权一次新尝试；旧预留继续保留</label>
       <button class="secondary" onclick="authorizeRetry('${rid}','${row.attempt_id}','${row.request_hash}','${namespace}')">授权一次新尝试（保留旧预留）</button>` : row.retry_authorization_json ? `<p class="small muted">本请求已有一次新尝试授权（${row.retry_consumed ? '已使用' : '待使用'}），旧潜在费用仍保留。</p>` : ''}
       <button onclick="reconcileUsage('${rid}','${row.attempt_id}','${row.request_hash}',${row.status === 'sent_unknown'},'${namespace}')">${row.status === 'sent_unknown' ? '保存核实响应与用量' : '保存核实用量'}</button></details>`).join('')}</div>`;
 }
@@ -1414,9 +1807,10 @@ async function authorizeRetry(rid, attemptId, requestHash, namespace = 'runs') {
   } catch (e) { toast(errText(e), true); }
 }
 
-async function pollEvents(rid, cursor) {
+async function pollEvents(rid, cursor, current) {
   try {
     const r = await api("GET", `/runs/${rid}/events?cursor=${cursor}`);
+    if (!current()) return;
     window._evCursor = r.events.length ? r.events[r.events.length - 1].seq : cursor;
     const el = document.getElementById("ev-out");
     if (el && r.events.length) {
@@ -1425,22 +1819,25 @@ async function pollEvents(rid, cursor) {
     }
   } catch (e) { /* 轮询失败静默重试 */ }
 }
-async function continueRun(rid) {
-  await api("POST", `/runs/${rid}/continue`); toast("已继续优化");
-  pageRunDetail(rid);
+async function continueRun(rid, revision) {
+  try {
+    await api("POST", `/runs/${rid}/continue`, {revision});
+    toast("已按本次冻结的配置继续优化");
+    await pageRunDetail(rid);
+  } catch (e) { toast(errText(e), true); await pageRunDetail(rid); }
 }
 async function saveBudgetAndResume(rid, revision) {
   try {
-    await api("PATCH", `/runs/${rid}/budget`, {revision, limits: {
+    const updated = await api("PATCH", `/runs/${rid}/budget`, {revision, limits: {
       total_limit: document.getElementById("rb-total").value.trim(),
       search_limit: document.getElementById("rb-search").value.trim(),
       acceptance_limit: document.getElementById("rb-accept").value.trim()}});
-    await api("POST", `/runs/${rid}/resume`);
+    await api("POST", `/runs/${rid}/resume`, {revision:updated.revision});
     await pageRunDetail(rid);
   } catch (e) { toast(errText(e), true); }
 }
-async function resumeInterruptedRun(rid) {
-  try { await api("POST", `/runs/${rid}/resume`); await pageRunDetail(rid); }
+async function resumeInterruptedRun(rid, revision) {
+  try { await api("POST", `/runs/${rid}/resume`, {revision}); await pageRunDetail(rid); }
   catch (e) { toast(errText(e), true); }
 }
 async function lockCand(rid, cid) {
@@ -1451,22 +1848,74 @@ async function lockCand(rid, cid) {
   } catch (e) { toast(errText(e), true); }
 }
 async function cancelRun(rid, revision) {
-  try { await api("POST", `/runs/${rid}/cancel`, { revision });
-    toast("已请求停止：停止派发新请求，在途结果仍入账；已完成输出保留"); pageRunDetail(rid); }
-  catch (e) { toast(errText(e), true); }
+  try {
+    const run = await api("POST", `/runs/${rid}/cancel`, {revision});
+    toast(run.state === "stopping" ? "已请求停止，等待在途调用记账" :
+      run.state === "cancelled" ? "已停止优化，保留已完成结果和未核实费用预留" : "运行已结束");
+  } catch (e) { toast(errText(e), true); }
+  await pageRunDetail(rid);
 }
 
 /* ---------------- 第五步：用新例子验证（§9） ---------------- */
-function decisionPill(d) {
-  const map = { verified_improvement: ["验证有效", "ok"], no_improvement: ["未见提升", "warn"],
+function reportInfo(report) {
+  if (report.decision === 'verified_improvement' && !report.formal_eligible) return ['历史结论，须重新核验', 'warn'];
+  if (report.decision === 'no_improvement' && report.stats?.diff > 0) return ['样本有改善，尚未证实', 'warn'];
+  return decisionInfo(report.decision);
+}
+function reportPill(report) {
+  return pill(...reportInfo(report));
+}
+function decisionInfo(d) {
+  const map = { trial_improvement: ["试验有改善，仅供试用", "warn"], verified_improvement: ["验证有效", "ok"], no_improvement: ["未见提升", "warn"],
     regression: ["存在退步", "bad"], inconclusive: ["证据不足（尚未证实）", "warn"],
     evaluation_invalid: ["评价无效", "bad"] };
-  const [label, cls] = map[d] || [d, ""];
+  return map[d] || ["结论待核对", "warn"];
+}
+function decisionPill(d) {
+  const [label, cls] = decisionInfo(d);
   return pill(label, cls);
+}
+function reportLink(pid, id) {
+  return `<a href="#/proj/${esc(pid)}/report/${esc(id)}" title="打开只读报告">${esc(id)}</a>`;
+}
+function reportRow(pid,r,withTime=true) {
+  const s = r.stats || {};
+  return `<tr><td class="small">${reportLink(pid,r.id)}${r.candidate_ref === r.baseline_ref ? '（仅原版）' : ''}</td>
+    <td>${reportPill(r)}</td><td>${Number.isFinite(s.diff) ? (s.diff * 100).toFixed(1)+'pp' : '未记录'}</td>
+    <td class="small">考题 ${esc(s.group_n ?? '未记录')} 组（未知 ${esc(s.unknown ?? '未记录')}）</td>
+    ${withTime ? `<td class="small">${esc(fmtTime(r.created_at))}</td>` : ''}</tr>`;
+}
+async function pageReportHistory(pid,id) {
+  const target = location.hash;
+  const back = `<a href="#/proj/${esc(pid)}/verify">← 返回验证报告列表</a>`;
+  setMain(`<div class="card">正在读取指定报告…</div>`);
+  try {
+    const body = await renderReportDetail(id,{pid,readOnly:true});
+    if (state.pid !== pid || location.hash !== target) return;
+    setMain(`<h1>历史验收报告</h1>${back}${body}`);
+  } catch (e) {
+    if (state.pid !== pid || location.hash !== target) return;
+    setMain(`<div class="card">无法打开该报告：${esc(errText(e))}<p>${back}</p></div>`);
+  }
+  window.scrollTo(0,0);
+}
+function showFinishedReport(report, pid, rid) {
+  if (!report?.id || report.run_id !== rid || report.project_id !== pid) {
+    throw new Error('未收到匹配的报告，请从该运行核对结果。');
+  }
+  // Keep the explicit response ID for this history entry only. A baseline-only
+  // run is not the current workflow and must never replace its report pointer.
+  const target = `#/proj/${pid}/verify`;
+  const method = location.hash === target ? 'replaceState' : 'pushState';
+  history[method]({examReport:{pid,id:report.id}},'',target);
+  toast('独立验证完成：' + reportInfo(report)[0]);
+  return route();
 }
 function acceptanceTaskCard(r) {
   const job = r.acceptance_job;
-  if (!job || job.state === "completed") return "";
+  if (!job) return "";
+  if (job.state === "completed") return job.report_id
+    ? `<div class="card">独立验证已完成，查看只读报告：${reportLink(r.project_id,job.report_id)}</div>` : "";
   const paused = ["paused_budget", "paused_interrupted", "bound"].includes(job.state);
   const unit = budgetUnit(r.budget);
   const fields = [["total_limit", "总额度"], ["search_limit", "搜索额度"], ["acceptance_limit", "验收额度"]];
@@ -1481,39 +1930,72 @@ function acceptanceTaskCard(r) {
     <button onclick="increaseExamBudget('${r.id}',${r.revision})">增加额度并继续考试</button>` : paused ? `<button onclick="continueExam('${r.id}')">继续同一考试</button>` : ""}</div>`;
 }
 
-PAGES.verify = async (p) => {
+// This is an upper bound on what the selected, deduplicated groups could
+// establish. It never changes the acceptance threshold or reserves a slot.
+function examPlanText(plan,count,total) {
+  if (!plan || !Number.isSafeInteger(plan.family_index) || !(plan.alpha_threshold>0))
+    return "暂时无法确认检验轮次或门槛，请先核对检验族。";
+  const n = count || total;
+  const {family_index,alpha_threshold,min_all_wins,min_groups} = plan;
+  const minimum = Math.max(min_all_wins,min_groups);
+  const status = count ? `已选 ${count} 组` : `尚未勾选，最多可选 ${total} 组`;
+  const head = `预计第 ${family_index} 轮，双侧配对检验须 p < ${alpha_threshold}。${status}。`;
+  const need = `全胜时统计上至少需 ${min_all_wins} 组；约定的来源下限为 ${min_groups} 组。`;
+  if (!n) return head + need + '请先补充不同来源的封存材料。';
+  if (n < minimum) {
+    const reason = n < min_all_wins
+      ? `即使全部仅新版可用，最小 p = ${2 ** (1-n)}，仍无法通过检验。`
+      : '即使全部改善，仍低于约定的独立来源下限。';
+    return head + reason + need + `建议至少再补 ${minimum-n} 组。现在继续会消耗所选考题和本轮验证机会。`;
+  }
+  return head + need + '数量上有机会，不能保证通过；持平、回退、未知或严重问题都会影响结论。';
+}
+function updateExamPlan() {
+  const section = document.getElementById('exam-batch');
+  if (!section) return;
+  const note = document.getElementById('exam-plan');
+  const plan = JSON.parse(section.dataset.plan);
+  note.textContent = examPlanText(plan,section.querySelectorAll('.exam-source:checked').length,
+    section.querySelectorAll('.exam-source').length);
+}
+PAGES.verify = async (p,inspection) => {
   const prog = await getProgress(p.id);
-  const [runs, reps, mans, examMaterials] = await Promise.all([
+  const [runs, reps, family, examMaterials] = await Promise.all([
     api("GET", `/projects/${p.id}/runs`), api("GET", `/projects/${p.id}/reports`),
-    api("GET", `/projects/${p.id}/manifests`),api('GET',`/projects/${p.id}/exam-materials`)]);
-  const sealedN = mans.sealed_count || 0;
-  const done = runs.runs.filter(r => r.id === prog.run_id && r.state === "completed" && r.locked_candidate);
+    api("GET", `/projects/${p.id}/exam-family`).catch(()=>null),api('GET',`/projects/${p.id}/exam-materials`)]);
+  const sealedN = examMaterials.group_n || 0;
+  const done = runs.runs.filter(r => r.id === prog.run_id && r.state === "completed" && r.locked_candidate && TaskInspector.runAllowed(inspection,r));
   const runOpts = done.map(r => `<option value="${r.id}">${esc(r.id)}（锁定：${esc(r.locked_candidate)}）</option>`).join("");
-  const repRows = reps.reports.map(r => `
-    <tr><td class="small">${esc(r.id)}</td><td>${decisionPill(r.decision)}</td>
-    <td>${(r.stats.diff * 100).toFixed(1)}pp</td>
-    <td class="small">考题 ${r.stats.group_n} 组（未知 ${r.stats.unknown}）</td>
-    <td class="small">${esc(fmtTime(r.created_at))}</td></tr>`).join("");
+  const run = done[0];
+  const policy = run?.snapshot?.task_protocol_binding?.protocol || run?.snapshot?.acceptance?.policy || p.contract.acceptance_policy;
+  const plan = family?.next_sequence && {...family.next_sequence,min_groups:policy?.min_test_groups ?? 5,
+    family_context:family.context_hash};
+  const repRows = reps.reports.map(r=>reportRow(p.id,r)).join("");
+  const shown = history.state?.examReport;
+  const extra = shown?.pid === p.id && shown.id !== prog.report_id &&
+    reps.reports.some(r=>r.id===shown.id && r.project_id===p.id) ? shown.id : null;
   return `
   ${stepBar(prog, p.id)}
   ${flowIntro("最终检验：用优化期间系统碰不到的“考题”（" + "封存测试集）测试，防止只是背会了练习题。",
     "先在运行详情里锁定一个待验证版本（或选择保留原版），然后回到这里点“发起独立验证”。",
     "得到明确结论：验证有效 / 未见提升 / 存在退步 / 证据不足——以及完整的效果报告和新提示词。")}
+  ${TaskInspector.gate(p,inspection)}
   <div class="card">
     <b>为什么要独立验证</b>
     <p class="muted small">检查修改是否不仅修好了已经看过的案例，还适用于未参与优化的新情况。
     固定候选、评价规则和模型配置后，对原始版与候选版进行可比测试。
     ${reps.reports.length ? "" : pill("尚未独立验证", "warn")}</p>
-    <div class="flex">
-      <div><label>已完成并锁定候选的运行</label><select id="acc-run">${runOpts}</select></div>
-      <div style="flex:0"><label> </label><button onclick="acceptRun()"
-        title="解封考题并做最终对照测试">发起独立验证（解封测试集）</button></div>
-    </div>
-    <fieldset id="exam-batch"><legend>本次验证使用哪些独立来源</legend>
-    <p class="small muted">仅绑定选中来源的全部材料；未选来源保留给后续验证。原文保持封存，开始后成员不可更换。</p>
-    ${Object.entries(Object.groupBy(examMaterials.items,item=>item.source_group_id)).map(([source,items])=>`<label><input type="checkbox" class="exam-source" value="${esc(JSON.stringify(items.map(item=>item.id)))}">${esc(source)}（${items.length}份封存材料）</label>`).join('') || '<p>没有未消费的封存来源，请补充新来源并冻结。</p>'}</fieldset>
+    <div><label for="acc-run">已完成并锁定候选的运行</label><select id="acc-run" ${run ? '' : 'disabled'}>${runOpts || '<option value="">暂无可验证运行</option>'}</select></div>
+    <fieldset id="exam-batch" data-plan="${esc(JSON.stringify(plan || null))}" onchange="updateExamPlan()" ${run?.acceptance_job ? 'disabled' : ''}><legend>本次验证使用哪些独立来源</legend>
+    ${!run ? '<p class="small">尚未锁定可验证版本。现在可勾选来源预估组数，不会解封或消耗考题。</p>' : ''}
+    <p class="small muted">同源或相同输入会合并。共 ${examMaterials.item_n} 份材料，按 ${examMaterials.group_n} 组抽验；来源待核对、未声明材料类型或含合成样本的批次不能正式采纳。勾选后整组绑定，未选材料保留。</p>
+    ${sourceChoices(examMaterials.items)}</fieldset>
+    ${run?.acceptance_job ? '<p class="small muted">该运行已绑定考题，不能重新解封。请在下方查看任务或报告。</p>' :
+      `<div class="tip"><b>解封前检查</b><p id="exam-plan" role="status">${esc(examPlanText(plan,0,sealedN))}</p>
+       ${run?.locked_candidate==='baseline' ? '<p>当前保留的是原版，验证仍会消耗考题，不能证明新版有提升。</p>' : ''}
+       <button data-new-run onclick="acceptRun()" ${!run || !sealedN || !plan?.alpha_threshold ? 'disabled' : ''} aria-describedby="exam-plan" title="解封考题并做最终对照测试">发起独立验证（解封测试集）</button></div>`}
     <div class="tip"><b>发起后会怎样：</b>考题（封存测试集）解封一次性使用，之后不能再作为独立证明——
-      所以请在确认候选版本满意后再发起。结论只有五种，全部如实呈现：</div>
+      所以请在确认候选版本满意后再发起。模拟模型、合成材料及来源不明的结果均不能正式采用。</div>
     <div class="legend-row">
       <div class="legend-chip"><span class="dot2" style="background:var(--ok)"></span><span><b>验证有效</b><small>改善有独立证据支持，可采用</small></span></div>
       <div class="legend-chip"><span class="dot2" style="background:var(--warn)"></span><span><b>未见提升</b><small>保留原版是正常结果</small></span></div>
@@ -1522,15 +2004,16 @@ PAGES.verify = async (p) => {
       <div class="legend-chip"><span class="dot2" style="background:var(--muted)"></span><span><b>评价无效</b><small>评分过程出错，结论不可信</small></span></div>
     </div>
     ${done.length ? "" : `<p class="small muted" style="margin-top:4px">还没有可验证的运行：先在「自动优化」里完成一次运行，并在运行详情中锁定待验证版本（或保留原版）。</p>`}
-    ${sealedN ? `<div class="tip"><b>人工投入估算：</b>当前封存考题 ${sealedN} 组；本系统尚无实测人工评审工时。先对 3–5 组试标计时，再用实测中位耗时估算整批工作量，不把演示数字当承诺。</div>` : ""}
+    ${sealedN ? `<div class="tip"><b>人工投入估算：</b>当前封存考题 ${sealedN} 个有效分组；本系统尚无实测人工评审工时。先对 3–5 组试标计时，再用实测中位耗时估算整批工作量，不把演示数字当承诺。</div>` : ""}
   </div>
   <div class="card">
     <b>验证报告</b>
     ${reps.reports.length ? `<table><tr><th>报告</th><th>结论</th><th>配对差异</th><th>规模</th><th>时间</th></tr>${repRows}</table>`
       : `<p class="muted small">尚无报告。注意：优化样例上的改善不构成独立证明。</p>`}
   </div>
-  ${done.map(acceptanceTaskCard).join("")}
-  ${prog.report_id ? await renderReportDetail(prog.report_id) : '<div class="card"><p>本轮尚无独立验证报告。上表保留的是历史报告，不能作为本轮候选的采用依据。</p></div>'}
+  ${done.filter(r=>r.acceptance_job?.state!=='completed').map(acceptanceTaskCard).join("")}
+  ${extra ? await renderReportDetail(extra,{pid:p.id,readOnly:true}) : ''}
+  ${prog.report_id ? await renderReportDetail(prog.report_id,{pid:p.id}) : '<div class="card"><p>本轮尚无独立验证报告。上表保留的是历史报告，不能作为本轮候选的采用依据。</p></div>'}
   <div class="card">
     <b>使用与继续优化</b>
     <p class="muted small">复制文本不等于验证通过；只有结论为“验证有效”的报告才支持正式采用（发布记录会绑定该报告）。
@@ -1542,16 +2025,19 @@ PAGES.verify = async (p) => {
     <a href="#/proj/${p.id}/decide"><button>下一步：决定是否使用 →</button></a>
   </div>`;
 };
-async function renderReportDetail(repId) {
-  const r = await api("GET", `/reports/${repId}`);
-  const s = r.stats;
+async function renderReportDetail(repId, {pid=state.pid,readOnly=false}={}) {
+  const r = await api("GET", `/reports/${encodeURIComponent(repId)}`);
+  if (r.id !== repId || r.project_id !== pid) throw new Error('报告不属于当前项目。');
+  const baselineOnly = !!r.baseline_ref && r.candidate_ref === r.baseline_ref;
+  readOnly = readOnly || baselineOnly;
+  const s = r.stats || {};
   const psStats = s.problem_stats || {};
   const es = s.evidence_scope || {};
   const abcd = psStats.abcd || {};
   // 通俗解读：先给一句话结论与建议，再给细节
-  const nextAdvice = {
-    verified_improvement: `改善有独立证据支持，可以采用候选版本投入实际使用（见第 6 节复制）。
-      注意“验证有效”基于本批考题范围；换人群或换题型时建议再验证。`,
+  const nextAdvice = readOnly ? '' : r.evidence_grade !== 'business' ? esc(r.evidence_note || '缺少有效证据，只能试用。') : {
+    verified_improvement: r.formal_eligible ? `改善有独立证据支持，仍需负责人确认后才能采用。
+      注意“验证有效”基于本批考题范围；换人群或换题型时建议再验证。` : "报告未通过当前资格核验，不可正式采用。请在第二步核对当前任务和评价标准。若版本已变化，请用新来源重新验证。",
     no_improvement: `没有发现可靠改善——这是正常结果，保留原版即可。候选版本仍保留在「提示词版本」中，
       想继续尝试可回第三/四步补充专家意见后再次优化。`,
     regression: `候选版本存在退步，不要采用。建议回第四步查看淘汰候选的依据，或补充专家意见后重新优化。`,
@@ -1568,20 +2054,32 @@ async function renderReportDetail(repId) {
     <div class="grid2">
       <div><b>原始版（v${base.version_no}，${base.length || String(base.body).length} 字）</b><div class="out-text small">${esc(base.body)}</div></div>
       <div><b>候选版（v${cand.version_no}，${cand.length || String(cand.body).length} 字）</b><div class="out-text small">${esc(cand.body)}</div></div>
-    </div>
+    </div>`;
+    if (!readOnly) promptBlock += `
     <button class="grey" onclick="copyPrompt('${r.candidate_ref}')">复制候选提示词</button>
     <button class="grey" onclick="exportReport('${r.id}')">导出报告（JSON）</button>
     <button class="grey" onclick="exportUsePackage('${r.id}')" title="提示词正文+变量+哈希+适用范围，不含密钥与考题原文">下载使用包（JSON）</button>
     <span class="muted small">复制文本≠验证通过：只有结论为“验证有效”时才建议正式采用。</span>`;
   } catch (e) { promptBlock = `<p class="muted small">（提示词明细不可用）</p>`; }
-  const stat = (k, v) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+  const stat = (k, v) => `<div class="stat"><div class="k">${k}</div><div class="v">${v ?? '未记录'}</div></div>`;
+  const percent = value => Number.isFinite(value) ? (value*100).toFixed(1)+'%' : '未记录';
+  const improvement = Number.isFinite(s.diff) ? (s.diff>=0 ? '+' : '') + (s.diff*100).toFixed(1)+'pp' : '未记录';
+  const worstP = s.measurement?.worst_case?.p, threshold = s.test_sequence?.alpha_threshold;
+  const underpowered = Number.isFinite(worstP) && Number.isFinite(threshold) && worstP>=threshold;
   return `
   ${contentProtocolSummary(s.policy?.task_protocol_binding?.protocol)}
   <div class="card">
-    <b>结果报告 ${esc(r.id)}</b> ${decisionPill(r.decision)}
+    <b>结果报告 ${esc(r.id)}</b> ${reportPill(r)}
+    ${readOnly ? `<div class="tip" data-readonly-report="${esc(r.id)}"><b>${baselineOnly ? '仅原版对照 · ' : ''}历史报告（只读）</b>：${baselineOnly ? '两侧使用同一提示词，不能证明新版有提升。' : ''}仅复查这次验证，不改变本轮报告或使用版本。<br>所属运行：${esc(r.run_id)} · ${esc(fmtTime(r.created_at))}</div>` : ''}
+    ${!baselineOnly && r.decision==='no_improvement' && s.diff>0 ? `<p class="tip" data-observed-gain>
+      本批样本观察到 ${improvement}，但还不足以证明改善。
+      ${underpowered ? `最坏情况下配对检验 p = ${worstP}，未达到本轮 p &lt; ${threshold} 的要求。达到最少组数不等于通过检验。`
+        : '请核对下方的质量、风险及验证门槛。'}</p>` : ''}
+    ${TaskInspector.metricSummary("独立验证 · 原版",s.metric_summary?.baseline)}
+    ${TaskInspector.metricSummary("独立验证 · 候选",s.metric_summary?.candidate)}
       <div class="tip" style="margin-top:8px"><b>怎么看这份报告：</b>
       先看第 1 节的结论和建议；第 2、3 节回答“你最关心的问题解决了吗、有没有改出新问题”；
-      第 4 节是独立考题上的对照数据；最后一节可直接复制新提示词。统计术语可悬停查看，也可查「名词解释」。</div>
+      第 4 节是独立考题上的对照数据；${readOnly ? "第 6 节核对消耗（如有记录），最后一节查看当时的提示词。" : "最后一节可直接复制新提示词。"}统计术语可悬停查看，也可查「名词解释」。</div>
     ${nextBox}
     ${(() => {
       const g = r.gates || {};
@@ -1590,10 +2088,10 @@ async function renderReportDetail(repId) {
       const reasons = (r.reason_codes || []).map(r => `<li>${esc(r)}</li>`).join("");
       return `<div class="report-section"><h2>结论分层（证据 → 质量 → 门槛 → 采用资格）</h2>
       <div class="stat-grid">
-        <div class="stat"><div class="k">证据状态</div><div class="v small" style="font-size:14px">${esc(r.evidence_status || "-")}</div></div>
-        <div class="stat"><div class="k">质量结论</div><div class="v small" style="font-size:14px">${esc(r.quality_decision || "-")}</div></div>
+        <div class="stat"><div class="k">证据状态</div><div class="v small" style="font-size:14px">${esc(r.evidence_grade === 'business' ? r.evidence_status : '非业务证明')}</div></div>
+        <div class="stat"><div class="k">质量结论</div><div class="v small" style="font-size:14px">${esc(r.decision === 'verified_improvement' && !r.formal_eligible ? '历史结论，须重新核验' : r.quality_decision || '-')}</div></div>
         ${gateRow}
-        <div class="stat"><div class="k">采用资格</div><div class="v small" style="font-size:14px">${esc(r.eligibility || "-")}</div></div>
+        <div class="stat"><div class="k">采用资格</div><div class="v small" style="font-size:14px">${esc(readOnly ? '只读，不用于本轮采用' : r.evidence_grade === 'business' ? r.eligibility : '仅供试用')}</div></div>
       </div>
       ${reasons ? `<ul class="vp-list small">${reasons}</ul>` : ""}
       ${r.acceptance_id ? `<div class="small muted">一次绑定：本批考题已绑定本报告（候选 ${esc(((r.binding)||{}).candidate_hash)}…/协议 ${esc(((r.binding)||{}).policy_hash)}…），不能再为新候选提供独立证明。下一轮请补充新来源、冻结后启动新的优化运行。</div>` : ""}
@@ -1602,10 +2100,10 @@ async function renderReportDetail(repId) {
     })()}
     <div class="report-section"><h2>1. 结论</h2>
       <div class="stat-grid">
-        ${stat("结论", decisionPill(r.decision))}
-        ${stat("原始版可用率", (s.baseline_usable_rate * 100).toFixed(1) + "%")}
-        ${stat("候选版可用率", (s.candidate_usable_rate * 100).toFixed(1) + "%")}
-        ${stat("差异", (s.diff >= 0 ? "+" : "") + (s.diff * 100).toFixed(1) + "pp")}
+        ${stat("结论", reportPill(r))}
+        ${stat("原始版可用率", percent(s.baseline_usable_rate))}
+        ${stat("候选版可用率", percent(s.candidate_usable_rate))}
+        ${stat("差异", improvement)}
       </div>
       <div class="small muted">主指标：${esc(s.primary_metric || "-")}（“可用”指按你确认的评价标准达到可直接使用的水平）</div>
     </div>
@@ -1637,10 +2135,10 @@ async function renderReportDetail(repId) {
       </div>
       <details class="small"><summary>统计明细（供核对，可折叠）</summary>
         <div class="small muted">精确 McNemar 双侧 p = ${s.mcnemar_p != null ? Number(s.mcnemar_p).toFixed(6) : "-"}；
-        配对 bootstrap 95% 区间 [${(s.bootstrap.ci_low * 100).toFixed(1)}pp, ${(s.bootstrap.ci_high * 100).toFixed(1)}pp]；
-        缺失界限 ${(s.missing_bounds.low * 100).toFixed(1)}%–${(s.missing_bounds.high * 100).toFixed(1)}%
-        （未知 ${s.missing_bounds.unknown_n} 条未删除，计入区间）。
-        区间不跨 0 且观察提升达到门槛时才判“验证有效”。</div>
+        ${s.bootstrap ? `配对 bootstrap 95% 区间 [${(s.bootstrap.ci_low * 100).toFixed(1)}pp, ${(s.bootstrap.ci_high * 100).toFixed(1)}pp]；` : "未记录配对区间；"}
+        ${s.missing_bounds ? `缺失界限 ${(s.missing_bounds.low * 100).toFixed(1)}%–${(s.missing_bounds.high * 100).toFixed(1)}%
+        （未知 ${s.missing_bounds.unknown_n} 条未删除，计入区间）。` : "未记录缺失界限。"}
+        正式结论还要求最坏情形下达到最小提升、通过本轮配对检验、样本及风险门槛，并核验材料来源和评价资格。</div>
       </details>
     </div>
     <div class="report-section"><h2>5. 证据范围与统计口径</h2>
@@ -1657,7 +2155,7 @@ async function renderReportDetail(repId) {
     </div>
     ${(() => {
       const u = s.acceptance_usage;
-      if (!u) return "";
+      if (!u) return '<div class="report-section"><h2>6. 独立验收消耗</h2><p>该历史报告未记录验收用量，不代表零消耗。</p></div>';
       const roleLabel = {generation:"生成", evaluation:"评价", optimizer:"优化器", reflection:"反思"};
       const roles = Object.entries(u.by_role || {}).map(([role, v]) =>
         `<tr><td>${esc(roleLabel[role] || role)}</td><td>${v.attempts}</td><td>${v.settled}</td><td>${v.failed}</td><td>${v.pending}</td><td>${v.known_tokens}</td></tr>`).join("");
@@ -1676,7 +2174,7 @@ async function renderReportDetail(repId) {
         <div class="small muted">${esc(u.cost_basis)}${u.unpriced_settled_attempts ? ` 已结算但缺少冻结价格的尝试：${u.unpriced_settled_attempts} 次。` : ""}</div>
       </div>`;
     })()}
-    <div class="report-section"><h2>7. 完整提示词与使用</h2>
+    <div class="report-section"><h2>7. ${readOnly ? "当时的提示词（只读）" : "完整提示词与使用"}</h2>
       ${promptBlock}
     </div>
   </div>`;
@@ -1712,27 +2210,54 @@ function exportReport(repId) {
   });
 }
 async function acceptRun() {
-  const rid = document.getElementById("acc-run").value;
+  const control = document.getElementById("acc-run");
+  const pid = state.pid, rid = control.value, target = location.hash;
   if (!rid) { toast("暂无可验收的运行：先完成优化并锁定候选", true); return; }
-  const job=await api('GET',`/runs/${rid}`);
-  if(job.acceptance_job) return continueExam(rid);
-  const selector=document.getElementById('exam-batch');
-  if(!selector) { location.hash=`#/proj/${state.pid}/verify`; return; }
-  const ids=[...selector.querySelectorAll('.exam-source:checked')].flatMap(input=>JSON.parse(input.value));
-  if(!ids.length) return toast('请选择本次独立验证使用的来源；其余来源将保留',true);
-  await continueExam(rid,{batch_item_ids:ids});
+  const button = document.querySelector('button[onclick="acceptRun()"]');
+  if (!button || button.disabled) return;
+  const current = () => button.isConnected && location.hash===target && state.pid===pid && control.value===rid;
+  button.disabled = true;
+  try {
+    const run = await api('GET',`/runs/${rid}`);
+    if (!current() || run.project_id !== pid) return;
+    if (run.acceptance_job) {
+      const job = run.acceptance_job;
+      location.hash = `#/proj/${pid}/` + (job.report_id ? 'report/'+job.report_id : job.state==='waiting_human' ? 'review/'+rid : 'run/'+rid);
+      return;
+    }
+    const selector = document.getElementById('exam-batch');
+    if (!selector) { location.hash=`#/proj/${pid}/verify`; return; }
+    if (!selector.querySelector('.exam-source:checked')) return toast('请选择本次独立验证使用的来源；其余来源将保留',true);
+    const family = await api('GET',`/projects/${pid}/exam-family`);
+    if (!current()) return;
+    const plan = JSON.parse(selector.dataset.plan);
+    if (!plan || plan.family_context !== family.context_hash ||
+        plan.family_index !== family.next_sequence?.family_index || plan.alpha_threshold !== family.next_sequence?.alpha_threshold) {
+      toast('验证轮次已变化或尚未核对，请按更新后的门槛重新选择。未消耗考题。', true);
+      return route();
+    }
+    const ids = [...selector.querySelectorAll('.exam-source:checked')].flatMap(input=>JSON.parse(input.value));
+    if (!ids.length) return toast('请选择本次独立验证使用的来源；其余来源将保留',true);
+    await continueExam(rid,{batch_item_ids:ids});
+  } catch (error) { if (current()) toast(errText(error),true); }
+  finally { if (button.isConnected) button.disabled = false; }
 }
 
 async function continueExam(rid, batch) {
-  const originalHash = location.hash;
+  const originalHash = location.hash, pid = state.pid;
   // Keep the task and stop control visible while the synchronous request runs.
   const timer = setInterval(() => {
     if (location.hash === originalHash) route();
   }, 1000);
-  try { const report = await api("POST", `/runs/${rid}/accept`,batch); toast(report.state === 'waiting_human' ? "整批输出已生成，请完成逐侧人工盲评" : "独立验证完成：" + report.decision); }
-  catch (e) { toast(errText(e), true); }
+  try {
+    const report = await api("POST", `/runs/${rid}/accept`,batch);
+    if (state.pid !== pid || location.hash !== originalHash) return;
+    if (report.state === 'waiting_human') toast("整批输出已生成，请完成逐侧人工盲评");
+    else if (report.id && originalHash.endsWith('/verify')) return showFinishedReport(report,pid,rid);
+    else toast(report.decision ? "独立验证完成：" + reportInfo(report)[0] : "考试任务已更新，请查看当前状态。");
+  } catch (e) { if (location.hash === originalHash) toast(errText(e), true); }
   finally { clearInterval(timer); }
-  await route();
+  if (state.pid === pid && location.hash === originalHash) await route();
 }
 
 async function cancelExam(rid) {
@@ -1742,29 +2267,36 @@ async function cancelExam(rid) {
 }
 
 async function pageHumanExam(rid) {
+  const pid = state.pid, target = `#/proj/${pid}/review/${rid}`;
+  if (location.hash !== target) return;
+  const run = await api('GET', `/runs/${rid}`);
+  if (location.hash !== target) return;
+  if (run.project_id !== pid) return setMain('<div class="card">该考试不属于当前项目，请从本项目的运行列表打开。</div>');
   const review = await api('GET', `/runs/${rid}/acceptance-review`);
-  window._humanExam = {rid, review};
+  if (location.hash !== target) return;
+  window._humanExam = {pid, rid, review, target};
   startHumanReviewTimer(rid);
   const choose = (id) => `<select id="${id}"><option value="unknown">无法判断</option><option value="yes">是</option><option value="no">否</option></select>`;
   setMain(`<h1>独立考试：人工最终盲评</h1>
-    <p>分别判断两侧输出。所有评审完成前隐藏版本身份；提交后锁定，刷新可继续。</p>
+    <p>分别判断两侧输出。所有评审完成前隐藏版本身份；提交后锁定，其他卡片的草稿会留在本页。刷新或离开后仅保留已提交的评审。</p>
     <p id="human-review-time" class="small muted">浏览器前台停留估算：0 秒（不等于净工时）</p>
-    <div class="card"><label>评审人</label><input id="human-reviewer" placeholder="填写姓名或可追溯身份">
+    <div class="card"><label for="human-reviewer">评审人</label><input id="human-reviewer" placeholder="填写姓名或可追溯身份">
     ${contentProtocolSummary(review.rubric.task_protocol)}
+    ${TaskInspector.reviewBrief(review.contract?.inspector_brief)}
     <details><summary>本场冻结的任务合同与完整评分标准</summary><pre>${esc(JSON.stringify({contract:review.contract, rubric:review.rubric}, null, 2))}</pre></details></div>
     ${review.pairs.map((pair, index) => `<div class="card"><h2>第 ${index + 1} 组</h2>
       <details open><summary>实际输入与评价参考</summary><pre>${esc(JSON.stringify({input:pair.task_input, reference:pair.reference}, null, 2))}</pre></details>
       <div class="grid2">${['A','B'].map(side => { const data = pair.sides[side], id = `human-${index}-${side}`;
-        return `<div><h3>输出 ${side}</h3><pre>${esc(data.text)}</pre><p class="small">生成状态：${esc(data.generation_status)}</p>
-        ${data.submitted ? '<p>已提交并锁定</p>' : `<label>是否达到任务的可用标准</label>${choose(id+'-usable')}
-          <label>是否存在严重错误</label>${choose(id+'-severe')}
-          <label>判断依据（必填）</label><textarea id="${id}-reason"></textarea>
-          <label>问题类别（逗号分隔，可留空）</label><input id="${id}-categories">
-          <label>严重问题对应的规则</label><select id="${id}-rule"><option value="">请选择</option>${Object.entries(review.severity_rules).map(([key,description]) => `<option value="${esc(key)}">${esc(description)}</option>`).join('')}</select>
-          <label>输出原文证据（严重错误为“是”时必填）</label><textarea id="${id}-quote"></textarea>
-          <button onclick="submitHumanExam(${index},'${side}')">确认并锁定输出 ${side} 的评审</button>`}</div>`;
+        return `<div><h3>输出 ${side}</h3><pre>${esc(data.text)}</pre><p class="small">生成状态：${esc(({ok:"已生成",failed:"生成失败",truncated:"输出被截断",error:"生成异常"})[data.generation_status] || data.generation_status)}</p>
+        ${data.submitted ? '<p>已提交并锁定</p>' : `<div id="${id}-rating"><label for="${id}-usable">是否达到任务的可用标准</label>${choose(id+'-usable')}
+          <label for="${id}-severe">是否存在严重错误</label>${choose(id+'-severe')}
+          <label for="${id}-reason">判断依据（必填）</label><textarea id="${id}-reason"></textarea>
+          <label for="${id}-categories">问题类别（逗号分隔，可留空）</label><input id="${id}-categories">
+          <label for="${id}-rule">严重问题对应的规则</label><select id="${id}-rule"><option value="">请选择</option>${Object.entries(review.severity_rules).map(([key,description]) => `<option value="${esc(key)}">${esc(description)}</option>`).join('')}</select>
+          <label for="${id}-quote">输出原文证据（严重错误为“是”时必填）</label><textarea id="${id}-quote"></textarea>
+          <button onclick="submitHumanExam(${index},'${side}')">确认并锁定输出 ${side} 的评审</button></div>`}</div>`;
       }).join('')}</div></div>`).join('')}
-    <button ${review.complete ? '' : 'disabled'} onclick="finishHumanExam()">全部评审已提交，汇总独立验收报告</button>
+    <button id="human-finish" ${review.complete ? '' : 'disabled'} onclick="finishHumanExam()">全部评审已提交，汇总独立验收报告</button>
     <a href="#/proj/${state.pid}/run/${rid}">返回运行</a>`);
 }
 
@@ -1817,8 +2349,12 @@ function stopHumanReviewTimer(rid) {
 }
 
 async function submitHumanExam(index, side) {
-  const {rid, review} = window._humanExam;
+  const exam = window._humanExam;
+  if (!exam || location.hash !== exam.target) return;
+  const {rid, review} = exam;
   const pair = review.pairs[index], output = pair.sides[side], id = `human-${index}-${side}`;
+  const card = document.getElementById(id+'-rating');
+  if (!card || output.submitted || card.dataset.saving) return;
   const value = suffix => document.getElementById(id + '-' + suffix).value;
   const tri = v => v === 'yes' ? true : v === 'no' ? false : null;
   const quote = value('quote'), position = output.text.indexOf(quote);
@@ -1829,27 +2365,52 @@ async function submitHumanExam(index, side) {
     evidence.push({rule_id:value('rule'), quote, start, end:start + Array.from(quote).length});
   }
   const reviewer = document.getElementById('human-reviewer').value;
+  const controls = [...card.querySelectorAll('input:enabled,select:enabled,textarea:enabled,button:enabled')];
+  const current = () => card.isConnected && window._humanExam === exam && location.hash === exam.target;
+  card.dataset.saving = 'true';
+  controls.forEach(el=>el.disabled=true);
   try {
-    await api('POST', `/runs/${rid}/acceptance-review/${pair.public_id}/${side}`, {
+    const result = await api('POST', `/runs/${rid}/acceptance-review/${pair.public_id}/${side}`, {
       context_hash:review.context_hash, output_hash:output.output_hash,
       usable:tri(value('usable')), severe:tri(value('severe')), reviewer, reason:value('reason'),
       categories:value('categories').split(/[,，]/).map(s=>s.trim()).filter(Boolean), evidence,
       review_elapsed_seconds:humanReviewElapsedSeconds(rid)});
+    if (!current()) return;
+    if (!result?.submitted) throw new Error('未收到确认，请核对提交状态。');
+    // Replace this side only: other sides may be dirty or saving concurrently.
+    output.submitted = true;
+    const locked = document.createElement('p');
+    locked.textContent = '已提交并锁定';
+    card.replaceWith(locked);
+    review.complete = review.pairs.every(p=>p.sides.A.submitted && p.sides.B.submitted);
+    document.getElementById('human-finish').disabled = !review.complete;
     toast('评审已提交并锁定');
-    await pageHumanExam(rid);
-    document.getElementById('human-reviewer').value = reviewer;
-  } catch (error) { toast(errText(error), true); }
+  } catch (error) {
+    if (!current()) return;
+    delete card.dataset.saving;
+    controls.forEach(el=>el.disabled=false);
+    toast(errText(error), true);
+  }
 }
 
 async function finishHumanExam() {
-  const {rid} = window._humanExam;
+  const exam = window._humanExam;
+  const button = document.getElementById('human-finish');
+  if (!button || button.disabled || !exam?.review.complete || location.hash !== exam.target) return;
+  const {pid,rid} = exam;
+  button.disabled = true;
   stopHumanReviewTimer(rid);
   try {
     const report = await api('POST', `/runs/${rid}/accept`);
+    if (!button.isConnected || exam !== window._humanExam || location.hash !== exam.target) return;
     if (report.state === 'waiting_human') { await pageHumanExam(rid); return; }
-    toast('人工独立验收完成：' + report.decision);
-    location.hash = `#/proj/${state.pid}/verify`;
-  } catch (error) { toast(errText(error), true); }
+    await showFinishedReport(report,pid,rid);
+  } catch (error) {
+    if (button.isConnected && location.hash === exam.target) {
+      button.disabled = false;
+      toast(errText(error), true);
+    }
+  }
 }
 
 async function increaseExamBudget(rid, revision) {
@@ -1874,11 +2435,14 @@ PAGES.data = async (p) => {
   const rows = items.items.map(it => `
     <tr>
       <td class="small">${esc(it.case_id)}</td>
-      <td class="small">${esc(it.source_group_id)}</td>
+      <td class="small">${esc(sourceLabel([it]))}
+        ${it.sealed ? "" : `<details><summary>核对来源</summary>
+          <input id="source-${it.id}" data-case="${esc(it.case_id)}" aria-label="来源编号" value="${esc(it.source_assured ? it.source_group_id : '')}">
+          <button class="grey" onclick="saveSource('${it.id}')">确认来源</button></details>`}</td>
       <td><span class="pill dot ${splitCls[it.split] || ""}">${esc(splitName[it.split] || it.split)}</span></td>
       <td class="small">${esc(Object.entries(it.runtime_input).map(([k, v]) => `${k}=${v}`).join("｜").slice(0, 80))}</td>
       <td class="nowrap-actions">
-        ${["dev", "select", "sealed_test"].map(sp =>
+        ${it.sealed ? "已封存" : ["dev", "select", "sealed_test", "unassigned"].map(sp =>
           `<button class="grey ${it.split === sp ? "current" : ""}"
             onclick="setSplit('${it.id}','${sp}')">${splitName[sp]}</button>`).join("")}
       </td>
@@ -1887,12 +2451,12 @@ PAGES.data = async (p) => {
   ${advIntro("这里管理优化用的原始材料：导入案例、按来源分组、把案例分成练习（开发）与考题（封存测试）。改动集合后需重新冻结才会生效。")}
   <div class="card">
     <b>导入案例（JSONL / CSV）</b>
-    <p class="muted small">预览校验会逐行指出问题，不会悄悄丢弃任何一行；同一批内容重复提交不会产生重复案例。</p>
+    <p class="muted small">同一业务事件请使用相同的 source_group_id；origin 填 real 或 synthetic。未填写来源的材料暂合并为一组，未明确声明真实来源的材料不可正式采纳。请在冻结前核对。</p>
     <div class="flex">
       <div style="flex:0 0 140px"><label>格式</label>
         <select id="imp-fmt"><option value="jsonl">JSONL</option><option value="csv">CSV（runtime:前缀）</option></select></div>
       <div style="flex:3"><label>内容</label>
-        <textarea id="imp-content" placeholder='{"case_id":"c001","runtime_input":{...},"evaluation_only":{...}}'></textarea></div>
+        <textarea id="imp-content" placeholder='{"case_id":"c001","source_group_id":"event-1","origin":"real","runtime_input":{...},"evaluation_only":{...}}'></textarea></div>
     </div>
     <div style="margin-top:8px">
       <button onclick="importPreview()">预览校验</button>
@@ -1926,6 +2490,14 @@ PAGES.data = async (p) => {
       `v${v.version_no}`).join("，") || "暂无"}（每次导入/冻结都会形成可追溯的版本）</div>
   </div>`;
 };
+async function saveSource(itemId) {
+  const input = document.getElementById(`source-${itemId}`);
+  if (!input.value.trim()) return toast("请填写可核对的来源编号。", true);
+  try {
+    await api("POST", `/projects/${state.pid}/groups`, {assignments:{[input.dataset.case]:input.value.trim()}});
+    toast("来源已确认，请核对用途并重新冻结。"); route();
+  } catch (e) { toast(errText(e), true); }
+}
 async function setSplit(itemId, split) {
   await api("POST", `/projects/${state.pid}/split`, { case_ids: [itemId], split });
   route();
@@ -2186,12 +2758,12 @@ PAGES.judge = async (p) => {
   audits.filter(task=>task.state==='running').forEach(task=>setTimeout(()=>{
     if(document.getElementById(`severity-${task.id}`)) pollSeverityAudit(task.id);
   },0));
-  const judgeOpts=js.judges.map(j=>`<option value="${esc(j.id)}">评价器 v${j.version_no} · ${esc(j.status)}</option>`).join('');
+  const judgeOpts=js.judges.map(j=>`<option value="${esc(j.id)}" data-recheck="${!!j.model_config?.calibration_policy?.blind_recheck}">评价器 v${j.version_no} · ${esc(j.status)}</option>`).join('');
   const rows = js.judges.map(j => `
     <tr><td>v${j.version_no}</td><td>${pill(j.status, j.status === "audited" ? "ok" :
       j.status === "stale" ? "bad" : "warn")}</td>
     <td class="small">构建 ${j.build_refs.length} / 审计 ${j.audit_refs.length}</td>
-    <td class="small">${j.metrics && j.metrics.audit ? `审计n=${j.metrics.audit.n}` : "未校准"}</td></tr>`).join("");
+    <td class="small">${j.metrics && j.metrics.audit ? `审计n=${j.metrics.audit.n}` : "未校准"}${TaskInspector.recheckResult(j)}</td></tr>`).join("");
   return `
   ${advIntro("评价器按已发布的标准自动打分。校准用于检验它与人工判断的一致程度；构建与审计必须使用不同来源的案例。")}
   <div class="card"><b>创建评价器</b>
@@ -2206,6 +2778,7 @@ PAGES.judge = async (p) => {
     <label>评分审计最少来源数<input id="jdg-min-groups" type="number" min="5" step="1"></label>
     <label>评分完全一致率下限（0–1）<input id="jdg-exact" type="number" min="0" max="1" step="any"></label>
     <label>评分弃权率上限（0–1）<input id="jdg-abstain" type="number" min="0" max="1" step="any"></label>
+    ${TaskInspector.recheckInfo()}
     <label>每条严重规则最少正例来源<input id="sev-positive" type="number" min="1" step="1"></label>
     <label>每条严重规则最少负例来源<input id="sev-negative" type="number" min="1" step="1"></label>
     <label>严重检测召回率置信下界要求（0–1）<input id="sev-recall" type="number" min="0" max="1" step="any"></label>
@@ -2214,12 +2787,12 @@ PAGES.judge = async (p) => {
     <label>严重审计置信水平（大于0.5、小于1）<input id="sev-confidence" type="number" min="0.500001" max="0.999999" step="any"></label>
     <label><input id="sev-simultaneous" type="checkbox">同时保护所有严重规则的统计置信度</label>
   </div>
-  <div class="card"><b>校准（构建集与审计集必须来自不同来源）</b>
-    <label>本次校准的评价器<select id="jdg-selected">${judgeOpts}</select></label>
+  <div class="card" id="jdg-out-card"><b>校准（构建集与审计集必须来自不同来源）</b>
+    <label>本次校准的评价器<select id="jdg-selected" onchange="document.getElementById(\'jdg-feedback\').replaceChildren()">${judgeOpts}</select></label>
     <label>构建集输出ID（每行一个，需人工核验gold）</label><textarea id="jdg-build" placeholder="out_..."></textarea>
     <label>审计集输出ID（独立来源，每行一个）</label><textarea id="jdg-audit"></textarea>
-    <div style="margin-top:8px"><button onclick="calibrateJudge()">运行校准</button></div>
-    <pre id="jdg-out" class="hidden"></pre>
+    <div style="margin-top:8px"><button onclick="calibrateJudge(this)">运行校准</button></div>
+    <div id="jdg-feedback" aria-live="polite"></div>
   </div>
   <div class="card"><b>评价器列表</b>
     <table><tr><th>版本</th><th>状态</th><th>规模</th><th>指标</th></tr>${rows}</table>
@@ -2339,6 +2912,12 @@ async function createJudge() {
   try {
   const score=readPolicy({min_groups:'jdg-min-groups',min_exact_rate:'jdg-exact',max_abstain_rate:'jdg-abstain'});
   const severe=readPolicy({min_positive_groups:'sev-positive',min_negative_groups:'sev-negative',min_recall_lower:'sev-recall',max_false_positive_upper:'sev-false-positive',max_unknown_rate:'sev-unknown',confidence:'sev-confidence'});
+  if (document.getElementById("jdg-recheck").checked) {
+    if (!score) throw new Error("额外复判还需填写来源数、完全一致率和弃权率三项评分门槛。");
+    const policy=readPolicy({min_repeat_agreement:"jdg-repeat",min_order_agreement:"jdg-order",min_control_recall:"jdg-control"});
+    if (!policy || Object.values(policy).some(v=>v<=0 || v>1)) throw new Error("三项复判门槛须大于 0 且不超过 1。");
+    score.blind_recheck = policy;
+  }
   const r = await api("POST", `/projects/${state.pid}/judges`, {
     rubric_id: document.getElementById("jdg-rubric").value,
     model_cfg: { connection_id: document.getElementById("jdg-conn").value,
@@ -2366,16 +2945,35 @@ async function createSeverityAudit(button) {
 function linesToIds(id) {
   return document.getElementById(id).value.split("\n").map(s => s.trim()).filter(Boolean);
 }
-async function calibrateJudge() {
+async function calibrateJudge(button) {
+  button.disabled = true;
   try {
-    const jid=document.getElementById('jdg-selected').value;
-    if (!jid) throw new Error('请先选择评价器。');
-    const r = await api("POST", `/judges/${jid}/calibrate`,
-      { build_refs: linesToIds("jdg-build"), audit_refs: linesToIds("jdg-audit") });
-    const out = document.getElementById("jdg-out");
-    out.classList.remove("hidden");
-    out.textContent = "状态：" + r.status + "\n" + JSON.stringify(r.metrics, null, 2);
+    const select = document.getElementById("jdg-selected");
+    const jid = select.value;
+    if (!jid) throw new Error("请先选择评价器。");
+    const payload = {build_refs:linesToIds("jdg-build"),audit_refs:linesToIds("jdg-audit")};
+    if (select.selectedOptions[0].dataset.recheck==="true") {
+      if (!payload.audit_refs.length) throw new Error("请填写独立审计集，每个维度须包含人工 0 分和 3 分对照。");
+      const count = 2 * payload.audit_refs.length;
+      const go = await uiConfirm({tone:"warn",title:"确认额外复判调用",okText:"确认并运行校准",
+        message:`每条审计样本同顺序复判一次，再交换参考与输出顺序复判一次。共额外 ${count} 次模型调用，真实连接可能额外收费。重复检查不增加独立样本数。每个维度须含人工 0 分和 3 分对照。`});
+      if (!go || !select.isConnected || select.value!==jid) return;
+      payload.confirm_recheck_calls = count;
+    }
+    const r = await api("POST", `/judges/${jid}/calibrate`,payload);
+    if (!select.isConnected || select.value!==jid) return;
+    const out = document.getElementById("jdg-feedback");
+    const admission = r.metrics?.admission;
+    const result = admission?.eligible !== true
+      ? "评分资格未通过。请核对独立样本和评分标准，正式验证先用人工盲评。"
+      : admission.severe_admission !== true || !r.metrics?.severity_audit?.audit_id
+        ? "评分检查通过，尚不能承担正式验证。还需单独完成严重错误审计。"
+        : "两项检查已通过，能否用于当前任务仍取决于任务规则和独立验证。";
+    out.innerHTML = `<p>${esc(result)}</p>${TaskInspector.recheckResult(r)}
+      <details><summary>查看本次校准的完整指标</summary><pre id="jdg-out"></pre></details>`;
+    out.querySelector("#jdg-out").textContent = "状态：" + r.status + "\n" + JSON.stringify(r.metrics,null,2);
   } catch (e) { toast(errText(e), true); }
+  finally { button.disabled = false; }
 }
 
 /* ---------------- 高级功能：提示词库 ---------------- */
@@ -2465,11 +3063,12 @@ async function diffPrompt() {
   const out = document.getElementById("df-out");
   out.classList.remove("hidden");
   out.textContent = `正文不同：${d.body_changed}；参数不同：${d.params_changed}；冻结段不同：${d.frozen_changed}\n\n` +
+    editDiffText(d.body_diff) + "\n\n" +
     `--- A 正文 ---\n${d.a_body}\n\n--- B 正文 ---\n${d.b_body}`;
 }
 
 /* ---------------- 高级功能：实验配置 ---------------- */
-PAGES.experiment = async (p) => {
+PAGES.experiment = async (p,inspection) => {
   advIntro("高级启动入口：完整配置快照、分阶段预算与批量模式。常规使用建议走左侧六步流程。")
   const [ps, mans, rs, js, conns, prices] = await Promise.all([
     api("GET", `/projects/${p.id}/prompts`), api("GET", `/projects/${p.id}/manifests`),
@@ -2492,6 +3091,7 @@ PAGES.experiment = async (p) => {
   window._budgetDrafts = {};
   return `
   ${advIntro("高级启动入口：完整配置快照、分阶段预算与批量模式。常规使用建议走左侧六步流程。")}
+  ${TaskInspector.gate(p,inspection)}
   <div class="card"><b>实验配置与启动（高级）</b>
     <p class="muted small">启动时会保存全部版本的快照（之后改配置不影响进行中的运行）；搜索与独立验证的预算分开记账；没有核实过价格时只能按 token 数设上限；同一键重复点击只会创建一次运行。</p>
     <div class="grid2">
@@ -2502,29 +3102,33 @@ PAGES.experiment = async (p) => {
       <div><label>模式</label><select id="ex-mode"><option value="explore">explore 探索</option>
         <option value="batch">batch 批量</option></select></div>
       <div><label>生成/评价/优化连接</label><select id="ex-conn" onchange="updateBudgetUnit()">${connOpts}</select></div>
-      <div><label>优化轮数上限</label><input id="ex-cand" type="number" value="3"></div>
+      <div><label for="ex-cand">优化轮数上限</label><input id="ex-cand" type="number" min="0" max="10000" value="3"></div>
+      <div hidden><label for="ex-gepa-rounds">GEPA 迭代上限（轮）</label><input id="ex-gepa-rounds" type="number" min="1" max="10000" value="3" disabled>
+        <p class="muted small">未产生候选也算一轮。连续无改善指完整可评的选择集平均分未提高。</p></div>
       <div><label>搜索策略</label><select id="ex-strategy" onchange="updateAdvancedOptimizationStrategy()">
         <option value="reflection">反思式逐轮优化</option><option value="single">单次反思改写</option>
         <option value="gepa">GEPA 前沿搜索（可选扩展）</option></select></div>
-      <div><label>GEPA评价调用上限</label><input id="ex-gepa-calls" type="number" min="1" max="10000" value="40" disabled></div>
+      <div hidden><label for="ex-gepa-calls">GEPA 案例评价上限（次）</label><input id="ex-gepa-calls" type="number" min="1" max="10000" value="40" disabled>
+        <p class="muted small">这不是模型请求数。最低为选择案例数 × 2 + 2。默认每批 3 条，首轮额度紧时预先改为 1 或 2 条；不拆开配对或选择集。生成、改写和完整复核另受模型请求与费用预算限制。</p></div>
       <div><label>开发集抽样</label><input id="ex-sample" type="number" value="8"></div>
       <div><label>最小提升阈值</label><input id="ex-delta" type="number" step="0.01" value="0.05"></div>
-      <div><label>连续无改善停止（轮）</label><input id="ex-stall" type="number" value="2"></div>
+      <div><label>连续无改善停止（轮）</label><input id="ex-stall" type="number" min="1" max="10000" value="2"></div>
       <div><label>提示词长度上限（字）</label><input id="ex-len" type="number" value="4000"></div>
       <div><label>人工参与模式</label><select id="ex-human"><option value="">自动连续执行</option>
         <option value="1">每轮等待人工评价</option></select><p class="muted small">GEPA目前连续搜索，不支持逐轮人工暂停。</p></div>
-      <div><label>独立考试的最终评价</label><select id="ex-final-eval"><option value="model">模型评价（须独立校准）</option><option value="human">人工逐侧盲评</option></select></div>
+      <div><label>独立考试的最终评价</label><select id="ex-final-eval"><option value="human">人工逐侧盲评</option><option value="model">模型评价（须选定已校准且通过严重风险审计的评价器）</option></select></div>
       <div><label>预算模式</label><select id="ex-bmode" onchange="changeBudgetMode()"><option value="token">Token 用量</option>
         <option value="money">金额估算</option></select></div>
       <div><label id="ex-total-label" for="ex-btotal">总额度（token）</label><input id="ex-btotal" type="number" min="0" value="2000000"></div>
       <div><label id="ex-search-label" for="ex-bsearch">搜索额度（token）</label><input id="ex-bsearch" type="number" min="0" value="1200000"></div>
       <div><label id="ex-accept-label" for="ex-baccept">验收预留（token）</label><input id="ex-baccept" type="number" min="0" value="600000"></div>
     </div>
+    ${searchLimitFields("ex")}
     <p id="ex-budget-help" class="small muted">Token额度包含输入与输出；在途和费用未知请求会保留预留。</p>
     <div class="small muted" style="margin-top:6px">开发集 ${devIds.length} 条 / 选择集 ${selIds.length} 条将按快照写入</div>
     <div style="margin-top:10px">
-      <button class="ghost" onclick="validateRun()">校验并预估</button>
-      <button onclick="startRunAdv()">启动实验</button>
+      <button class="ghost" data-new-run onclick="validateRun()">校验并预估</button>
+      <button data-new-run onclick="startRunAdv()">启动实验</button>
     </div>
     <pre id="ex-out" class="hidden"></pre>
   </div>`;
@@ -2539,6 +3143,7 @@ function updateAdvancedOptimizationStrategy() {
   human.disabled = strategy === "gepa";
   if (strategy === "gepa") human.value = "";
   document.getElementById("ex-gepa-calls").disabled = strategy !== "gepa";
+  searchModeFields("ex", strategy);
 }
 function changeBudgetMode() {
   const ids = ["ex-btotal", "ex-bsearch", "ex-baccept"];
@@ -2575,11 +3180,9 @@ function collectDraft() {
     models: { generation: { connection_id: conn }, evaluation: { connection_id: conn },
               optimizer: { connection_id: conn } },
     optimization: { strategy: document.getElementById("ex-strategy").value,
-      max_rounds: +document.getElementById("ex-cand").value,
-      gepa_max_metric_calls: +document.getElementById("ex-gepa-calls").value,
+      ...collectSearchLimits("ex", document.getElementById("ex-strategy").value),
       dev_sample_size: +document.getElementById("ex-sample").value,
       min_delta: +document.getElementById("ex-delta").value,
-      stall_rounds: +document.getElementById("ex-stall").value,
       length_limit_chars: +document.getElementById("ex-len").value,
       human_in_loop: !!document.getElementById("ex-human").value },
     budget: { mode: document.getElementById("ex-bmode").value,
@@ -2590,7 +3193,7 @@ function collectDraft() {
 }
 async function validateRun() {
   try {
-    const r = await api("POST", `/projects/${state.pid}/runs/validate`, collectDraft());
+    const r = await api("POST", `/projects/${state.pid}/runs/validate`, TaskInspector.bindRun(state.pid,collectDraft()));
     document.getElementById("ex-out").classList.remove("hidden");
     document.getElementById("ex-out").textContent =
       "校验通过。\n预算与冻结价格：\n" + JSON.stringify(r.snapshot.budget, null, 2) +
@@ -2602,31 +3205,28 @@ async function validateRun() {
 }
 async function startRunAdv() {
   try {
-    const r = await api("POST", `/projects/${state.pid}/runs`, collectDraft(),
-      { "Idempotency-Key": "ui-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8) });
+    const r = await submitRunOnce((pid, current) =>
+      createRunRequest(pid, TaskInspector.bindRun(pid, collectDraft()), current));
     toast("实验已启动：" + r.id);
     location.hash = `#/proj/${state.pid}/run/${r.id}`;
   } catch (e) { toast(errText(e), true); }
 }
 
 /* ---------------- 高级功能：验收报告 ---------------- */
-PAGES.acceptance = async (p) => {
-  advIntro("独立验收的原始入口；常规使用建议走第五步「用新例子验证」，那里有更完整的报告解读。")
+PAGES.acceptance = async (p,inspection) => {
   const [runs, reps] = await Promise.all([
     api("GET", `/projects/${p.id}/runs`), api("GET", `/projects/${p.id}/reports`)]);
-  const done = runs.runs.filter(r => r.state === "completed");
+  const done = runs.runs.filter(r => r.state === "completed" && r.locked_candidate && TaskInspector.runAllowed(inspection,r));
   const runOpts = done.map(r => `<option value="${r.id}">${esc(r.id)}（锁定：${esc(r.locked_candidate || "未锁定")}）</option>`).join("");
-  const repRows = reps.reports.map(r => `
-    <tr><td class="small">${esc(r.id)}</td><td>${decisionPill(r.decision)}</td>
-    <td>${(r.stats.diff * 100).toFixed(1)}pp</td>
-    <td class="small">n=${r.stats.group_n}（未知${r.stats.unknown}）</td></tr>`).join("")
+  const repRows = reps.reports.map(r=>reportRow(p.id,r,false)).join("")
     || `<tr><td colspan="4" class="muted small" style="text-align:center">暂无报告——完成独立验证后自动生成</td></tr>`;
   return `
   ${advIntro("独立验收的原始入口；常规使用建议走第五步「用新例子验证」，那里有更完整的报告解读。")}
+  ${TaskInspector.gate(p,inspection)}
   <div class="card"><b>发起独立验收</b>
     <p class="muted small">必须先在运行详情里锁定候选；解封后考题一次性消耗。</p>
-    <div class="flex"><div><label>已完成的运行</label><select id="acc-run">${runOpts}</select></div>
-    <div style="flex:0"><button onclick="acceptRun()">解封并验收</button></div></div>
+    <div class="flex"><div><label for="acc-run">已完成并锁定的运行</label><select id="acc-run" ${done.length?'':'disabled'}>${runOpts || '<option value="">暂无可验证运行</option>'}</select></div>
+    <div style="flex:0"><button data-new-run onclick="acceptRun()" ${done.length?'':'disabled'}>查看任务或前往验证</button></div></div>
   </div>
   <div class="card"><b>验收报告</b>
     ${reps.reports.length ? `<table><tr><th>报告</th><th>结论</th><th>配对差异</th><th>规模</th></tr>${repRows}</table>`
@@ -2665,23 +3265,25 @@ async function transferLearning(index) {
     toast('已另建练习副本并保留来源与原意见；原考试材料未改写');route();
   } catch(error) { toast(errText(error),true);button.disabled=false; }
 }
-PAGES.decide = async (p) => {
+PAGES.decide = async (p,inspection) => {
   const progress = await getProgress(p.id);
   const run = progress.run_id ? await api('GET', `/runs/${progress.run_id}`) : null;
   const report = progress.report_id ? await api('GET', `/reports/${progress.report_id}`) : null;
   const eligible = (run?.candidates || []).filter(c=>['kept','retained_alt'].includes(c.decision));
-  const adopted = report?.decision === 'verified_improvement' && report?.eligibility?.startsWith('可正式采用');
+  const trialAllowed = !!eligible.length && !progress.goal_confirmation_required;
+  const adopted = trialAllowed && TaskInspector.reportAllowed(inspection,report) && eligible.some(c=>c.prompt_version_id===report.candidate_ref);
   window._decisionContext = {pid:p.id, run_id:run?.id, context_hash:progress.context_hash, report_id:report?.id || ''};
   return `${stepBar(progress,p.id)}${flowIntro('把是否使用与是否经过验证分开，作出本轮明确决定。',
     '查看报告与候选取舍，然后选择维持原版、未验证试用，或依据合格报告采用。',
     '决定保存到本机；刷新或重启仍可查看。新一轮使用新来源验证。')}
     ${progress.active_task ? `<div class="card"><b>还有任务需要处理</b><p>${esc(progress.next_action)}</p><a href="#/proj/${p.id}/${progress.next_page}">返回当前任务</a></div>` : ''}
     ${report ? await renderReportDetail(report.id) : '<div class="card"><b>本轮尚未独立验证</b><p>练习和比较结果不能证明新版更好。没有可验证的改写时，保留原版是正常结果；保存试用会明确保留未验证身份。</p></div>'}
-    <div class="card"><b>本轮使用决定</b>
+    ${TaskInspector.gate(p,inspection)}
+  <div class="card"><b>本轮使用决定</b>
       ${progress.decision ? `<p id="decision-saved">已保存：${esc(({keep_original:'维持原版，不切换使用指针',save_trial:'保存试用，尚未独立验证',adopt:'依据本轮合格报告采用'})[progress.decision.decision])}</p>` : ''}
-      ${run && !progress.decision && !progress.active_task ? `<label for="decision-candidate">可供试用或采用的候选</label><select id="decision-candidate">${eligible.map(c=>`<option value="${esc(c.candidate_id)}">${esc(c.candidate_id)}：${esc(c.rationale || '')}</option>`).join('') || '<option value="">没有值得保留的改写</option>'}</select>
+      ${run && !progress.decision && !progress.active_task ? `<label for="decision-candidate">可供试用或采用的候选</label><select id="decision-candidate" onchange="document.getElementById('decision-adopt').disabled = this.selectedOptions[0]?.dataset.eligible !== 'true'">${eligible.map(c=>`<option value="${esc(c.candidate_id)}" data-eligible="${adopted && c.prompt_version_id===report.candidate_ref}" ${adopted && c.prompt_version_id===report.candidate_ref ? 'selected' : ''}>${esc(c.candidate_id)}：${esc(c.rationale || '')}</option>`).join('') || '<option value="">没有值得保留的改写</option>'}</select>
       <div class="flex mt"><button id="decision-keep" onclick="saveWorkflowDecision('keep_original')">维持原版，不切换版本</button>
-      <button class="grey" id="decision-trial" onclick="saveWorkflowDecision('save_trial')" ${eligible.length ? '' : 'disabled'}>保存试用（未验证）</button>
+      <button class="grey" id="decision-trial" onclick="saveWorkflowDecision('save_trial')" ${trialAllowed ? '' : 'disabled'}>保存试用（未验证）</button>
       <button id="decision-adopt" onclick="saveWorkflowDecision('adopt')" ${adopted ? '' : 'disabled'}>依据合格报告采用</button></div>
       <p class="small muted">保存试用不会改变当前正式使用版本。正式采用由服务器重新核验报告、正文、协议、风险与评价证据，不靠按钮状态放行。</p>` : !run ? `<p>请先完成本轮搜索。<a href="#/proj/${p.id}/optimize">返回自动优化</a></p>` : ''}
       <a href="#/proj/${p.id}/usage">查看使用安排、回滚和反馈</a>
@@ -2692,74 +3294,212 @@ PAGES.decide = async (p) => {
 async function saveWorkflowDecision(decision) {
   const context = window._decisionContext;
   if (!context || context.pid !== state.pid || !context.run_id) return toast('当前运行已变化，请刷新', true);
-  const buttons = [...document.querySelectorAll('[id^="decision-"]')].filter(el=>el.tagName === 'BUTTON');
-  buttons.forEach(button=>button.disabled=true);
+  // Disable only live controls. On failure a previously blocked action
+  // must never be enabled (including when another tab changed the goal).
+  const controls = [...document.querySelectorAll('button[id^="decision-"]:enabled, #decision-candidate:enabled')];
+  controls.forEach(control=>control.disabled=true);
   try {
-    await api('POST', `/projects/${context.pid}/workflow/decision`, {...context,decision,
+    const saved = await api('POST', `/projects/${context.pid}/workflow/decision`, {...context,decision,
       candidate_id:document.getElementById('decision-candidate')?.value || ''});
-    toast('本轮决定已保存，使用与验证状态分别保留');
+    let note = '本轮决定已保存，使用与验证状态分别保留';
+    if (decision !== 'keep_original') {
+      const snapshot = await api('GET', `/projects/${context.pid}/releases`);
+      const linked = decision === 'adopt' ? snapshot.current :
+        snapshot.history.find(h => h.id === saved.release_ref && h.status === 'trial');
+      if (!linked || linked.id !== saved.release_ref || linked.prompt_version_id !== saved.candidate_ref ||
+          linked.report_ref !== saved.report_ref) {
+        note = '历史决定已保留，但当前记录已变化，请到使用与反馈核对。';
+      }
+    }
+    if (context !== window._decisionContext || state.pid !== context.pid ||
+        location.hash !== `#/proj/${context.pid}/decide`) return;
+    toast(note);
     route();
-  } catch (error) { toast(errText(error),true); buttons.forEach(button=>button.disabled=false); }
+  } catch (error) {
+    controls.forEach(control=>control.disabled=false);
+    if (context === window._decisionContext && ['WORKFLOW_CONTEXT_CHANGED','WORKFLOW_DECISION_LOCKED',
+        'GOAL_PROTOCOL_CONFIRMATION_REQUIRED','WORKFLOW_TASK_PENDING'].includes(error.body?.code)) await route();
+    toast(errText(error),true);
+  }
 }
-PAGES.usage = async (p) => {
-  advIntro("发布与回滚记录：正式采用必须绑定“验证有效”的报告；这里保留全部历史，回滚不删除任何记录。")
+PAGES.usage = async (p, inspection) => {
   const [rel, reps, ps, fb] = await Promise.all([
     api("GET", `/projects/${p.id}/releases`), api("GET", `/projects/${p.id}/reports`),
     api("GET", `/projects/${p.id}/prompts`), api("GET", `/projects/${p.id}/feedback`)]);
-  const pvOpts = ps.prompts.map(v => `<option value="${v.id}">${esc(v.name)} v${v.version_no}</option>`).join("");
-  const repOpts = `<option value="">（无——只能trial）</option>` + reps.reports
-    .map(r => `<option value="${r.id}">${esc(r.id)}（${esc(r.decision)}）</option>`).join("");
-  const hist = rel.history.map(h => `
-    <tr><td class="small">${esc(h.id)}</td><td class="small">${esc(h.prompt_version_id)}</td>
-    <td>${pill(h.status, h.status === "active" ? "ok" : h.status === "trial" ? "warn" : "")}</td>
-    <td class="small">${esc(fmtTime(h.created_at))}</td></tr>`).join("")
-    || `<tr><td colspan="4" class="muted small" style="text-align:center">暂无发布记录——完成验证后即可正式采用</td></tr>`;
+  const archived = p.status !== "active", current = rel.current;
+  const versions = new Map(ps.prompts.map(v => [v.id, `${v.name} v${v.version_no}`]));
+  const reports = new Map(reps.reports.map(r => [r.id, r]));
+  const label = id => versions.get(id) || id;
+  const qualified = h => {
+    const r = reports.get(h.report_ref);
+    return !!r && r.candidate_ref === h.prompt_version_id && TaskInspector.reportAllowed(inspection, r);
+  };
+  const reportRef = id => id && reports.has(id) && typeof reportLink === 'function' ? reportLink(p.id, id) : esc(id || "无报告");
+  const pvOpts = ps.prompts.map(v => `<option value="${esc(v.id)}">${esc(label(v.id))}</option>`).join("");
+  const repOpts = `<option value="">不绑定报告（仅供试用）</option>` + reps.reports.map(r => {
+    const eligible = TaskInspector.reportAllowed(inspection, r);
+    return `<option value="${esc(r.id)}" data-candidate="${esc(r.candidate_ref)}" data-eligible="${eligible}">${esc(label(r.candidate_ref))} · ${eligible ? '可采用' : '仅参考'} · ${esc(r.id.slice(-6))}</option>`;
+  }).join("");
+  const hist = rel.history.map(h => {
+    const status = {active:"当前使用",trial:"仅试用",superseded:"已替换",rolled_back:"已回滚"}[h.status] || "历史记录";
+    const isSame = current && current.prompt_version_id === h.prompt_version_id && current.report_ref === h.report_ref;
+    const allowed = qualified(h);
+    const canRestore = !archived && current && !isSame && allowed && ["superseded","rolled_back"].includes(h.status);
+    const why = archived ? "已归档" : h.status === "trial" ? "不能回滚" : !allowed ? "需重新验收" :
+      isSame ? (current.id === h.id ? "正在使用" : "与当前相同") : "暂无正式版本";
+    return `<tr data-release-id="${esc(h.id)}">
+      <td><b>${esc(label(h.prompt_version_id))}</b>
+        <details><summary class="small">记录与报告 · ${esc(h.id.slice(-6))}</summary>
+          <div class="small">发布：${esc(h.id)}<br>版本：${esc(h.prompt_version_id)}<br>模型：${esc(h.model_config?.model || "未记录")}<br>报告：${reportRef(h.report_ref)}</div>
+        </details></td>
+      <td>${pill(status, h.status === "trial" || !allowed ? "warn" : h.status === "active" ? "ok" : "")}</td>
+      <td class="small">${esc(fmtTime(h.created_at))}</td>
+      <td>${canRestore ? `<button class="ghost" data-rollback="${esc(h.id)}" data-version="${esc(h.prompt_version_id)}"
+        data-label="${esc(label(h.prompt_version_id))}" data-report="${esc(h.report_ref)}"
+        aria-label="回滚到${esc(label(h.prompt_version_id))}，记录${esc(h.id.slice(-6))}" onclick="release('rollback',this)">回滚到此版</button>` : `<span class="small muted">${why}</span>`}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="4" class="small muted">尚无记录。试用和正式采用后都会在这里保留历史。</td></tr>';
   const fbRows = fb.feedback.map(f => `
     <tr><td class="small">${esc({direct:"直接采用",minor_edit:"轻微修改",major_edit:"实质修改",abandoned:"放弃"}[f.adoption] || f.adoption)}</td><td class="small">${esc(f.reason)}</td>
-    <td class="small">${esc(f.status)}</td><td class="small">${esc(fmtTime(f.created_at))}</td></tr>`).join("")
-    || `<tr><td colspan="4" class="muted small" style="text-align:center">暂无反馈——使用后欢迎回来记录实际效果</td></tr>`;
+    <td class="small">${esc(f.status === "pending_review" ? "待核验" : f.status)}</td><td class="small">${esc(fmtTime(f.created_at))}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="muted small" style="text-align:center">暂无反馈，使用后可回来记录实际效果。</td></tr>`;
   return `
-  ${advIntro("发布与回滚记录：正式采用必须绑定“验证有效”的报告；这里保留全部历史，回滚不删除任何记录。")}
-  <div class="card"><b>当前使用版本</b>
-    ${rel.current ? `<div class="kv">
-      <div>发布ID</div><div class="small">${esc(rel.current.id)}</div>
-      <div>提示词版本</div><div class="small">${esc(rel.current.prompt_version_id)}</div>
-      <div>绑定报告</div><div class="small">${esc(rel.current.report_ref || "无")}</div></div>`
-      : `<div class="muted">尚未正式发布任何版本。</div>`}
-  </div>
-  <div class="card"><b>发布</b>
-    <div class="flex">
-      <div><label>提示词版本</label><select id="rel-pv">${pvOpts}</select></div>
-      <div><label>验收报告（正式采用必须绑定“验证有效”的报告）</label><select id="rel-rep">${repOpts}</select></div>
-      <div style="flex:0"><label> </label>
-        <button onclick="release('active')">正式采用</button>
-        <button class="ghost" onclick="release('trial')">另存试用（不改指针）</button></div>
+  ${advIntro("正式采用和回滚只切换本项目的使用版本。试用不会替换正式版本，所有历史记录都会保留。")}
+  ${TaskInspector.gate(p,inspection)}
+  <section id="release-panel" data-project="${esc(p.id)}" data-archived="${archived}"
+    data-current="${esc(current?.id || '')}" data-revision="${current?.revision || 0}"
+    data-version="${esc(current?.prompt_version_id)}" data-report="${esc(current?.report_ref)}"
+    data-label="${esc(current ? label(current.prompt_version_id) : '尚无正式版本')}">
+    <div class="card"><b>当前使用版本</b>
+      ${current ? `<p>${esc(label(current.prompt_version_id))} · ${esc(current.model_config?.model || "模型未记录")}
+          ${qualified(current) ? pill("报告核验通过","ok") : pill("历史采用，需重新验收","warn")}</p>
+        <div class="small">绑定报告：${reportRef(current.report_ref)}</div>
+        <div class="small muted">发布：${esc(current.id)} · ${esc(fmtTime(current.created_at))}</div>`
+        : '<p class="muted">尚未正式采用任何版本。</p>'}
     </div>
-  </div>
-  <div class="card"><b>发布历史与回滚</b>
-    <table><tr><th>发布</th><th>版本</th><th>状态</th><th>时间</th></tr>${hist}</table>
-  </div>
+    <div class="card"><b>发布</b>
+      <div class="grid2">
+        <div><label for="rel-pv">提示词版本</label><select id="rel-pv" onchange="updateReleaseEligibility()">${pvOpts}</select></div>
+        <div><label for="rel-rep">验收报告</label><select id="rel-rep" onchange="updateReleaseEligibility()">${repOpts}</select></div>
+      </div>
+      <p class="small muted" role="status" id="release-note">${archived ? "项目已归档，使用记录仅供查看。" :
+        !ps.prompts.length ? "请先创建提示词版本。" : "正式采用需选择同一版本的合格报告。不选报告时只能试用。"}</p>
+      <div class="flex"><button id="rel-active" disabled onclick="release('active',this)">正式采用</button>
+        <button class="ghost" id="rel-trial" ${archived || !ps.prompts.length ? 'disabled' : ''} onclick="release('trial',this)">另存试用</button></div>
+    </div>
+    <div class="card"><b>发布历史与回滚</b>
+      <p class="muted small">只能回滚到仍通过核验的历史正式版本。确认后将恢复对应的提示词和模型配置，生成一条新的正式记录。</p>
+      <table id="release-history"><tr><th>提示词版本</th><th>状态</th><th>记录时间</th><th>操作</th></tr>${hist}</table>
+    </div>
+  </section>
   <div class="card"><b>使用反馈</b>
-    <div class="flex">
-      <div><label>针对发布ID</label><input id="fb-rel" value="${rel.current ? esc(rel.current.id) : ""}"></div>
-      <div><label>采用状态</label><select id="fb-adopt"><option value="direct">直接采用</option>
+    <div class="grid2">
+      <div><label for="fb-rel">针对发布 ID</label><input id="fb-rel" value="${esc(current?.id || '')}"></div>
+      <div><label for="fb-adopt">采用状态</label><select id="fb-adopt"><option value="direct">直接采用</option>
         <option value="minor_edit">轻微修改</option><option value="major_edit">实质修改</option>
         <option value="abandoned">放弃</option></select></div>
-      <div><label>原因</label><input id="fb-reason"></div>
-      <div style="flex:0"><label> </label><button onclick="sendFeedback()">提交反馈</button></div>
     </div>
-    <p class="muted small">使用反馈会进入待核验池，经人工确认后才可能成为新的练习案例，不会自动当作标准答案。</p>
+    <label for="fb-reason">原因</label><input id="fb-reason">
+    <p><button onclick="sendFeedback()">提交反馈</button></p>
+    <p class="muted small">使用反馈会进入待核验池，经人工核验后才可能成为新的练习案例，不会自动当作标准答案。</p>
     <table><tr><th>采用</th><th>原因</th><th>状态</th><th>时间</th></tr>${fbRows}</table>
   </div>`;
 };
-async function release(mode) {
+function updateReleaseEligibility() {
+  const panel = document.getElementById("release-panel");
+  if (!panel || panel.dataset.archived === "true" || panel.getAttribute("aria-busy") === "true") return;
+  const version = document.getElementById("rel-pv").value;
+  const option = document.getElementById("rel-rep").selectedOptions[0];
+  const mismatch = !!option?.value && option.dataset.candidate !== version;
+  const eligible = !mismatch && !!version && option?.dataset.eligible === "true";
+  document.getElementById("rel-active").disabled = !eligible;
+  document.getElementById("rel-trial").disabled = mismatch || !version;
+  document.getElementById("release-note").textContent = !version ? "请先创建提示词版本。" :
+    mismatch ? "所选版本与报告不匹配。请选择报告对应的提示词版本，或取消绑定报告后试用。" :
+    !eligible ? "缺少该版本的合格报告，目前只能试用。" :
+    panel.dataset.version === version && panel.dataset.report === option.value
+      ? "已在使用该版本和报告。再次确认不会新增发布记录。"
+      : "报告与提示词版本匹配，正式采用时将再次核验。";
+}
+
+// Keep only IDs and a random request key in this tab until the result is confirmed.
+// No prompt, model connection, evaluation content or feedback is stored here.
+const pendingReleases = new Set(), releaseKeys = new Map();
+function releaseIntent(path, payload) {
+  const slot = "release-intent:" + JSON.stringify([path, payload]);
+  let key = releaseKeys.get(slot);
+  try { key ||= sessionStorage.getItem(slot); } catch (_) { /* memory fallback */ }
+  if (!key) key = "release-" + crypto.getRandomValues(new Uint32Array(4)).join("-");
+  releaseKeys.set(slot, key);
+  try { sessionStorage.setItem(slot, key); } catch (_) { /* memory fallback */ }
+  return {key, clear() {
+    releaseKeys.delete(slot);
+    try { sessionStorage.removeItem(slot); } catch (_) { /* memory fallback */ }
+  }};
+}
+async function release(mode, button) {
+  const panel = document.getElementById("release-panel");
+  if (!panel || !button || button.disabled || !panel.contains(button)) return;
+  const {project:pid, current, revision, label:from} = panel.dataset;
+  const live = () => panel.isConnected && state.pid === pid && location.hash === `#/proj/${pid}/usage`;
+  if (!live() || pendingReleases.has(pid) || panel.dataset.archived === "true") return;
+  const rollback = mode === "rollback", trial = mode === "trial";
+  const option = panel.querySelector("#rel-pv").selectedOptions[0];
+  const version = rollback ? button.dataset.version : option?.value;
+  const report = rollback ? button.dataset.report : panel.querySelector("#rel-rep").value;
+  const to = rollback ? button.dataset.label : option?.textContent;
+  if (!version || (!trial && !report)) return;
+  const path = rollback ? `/releases/${current}/rollback` : `/projects/${pid}/releases`;
+  const payload = rollback ? {target_release_id:button.dataset.rollback} : {
+    prompt_version_id:version, report_ref:report, mode,
+    expected_current_release_id:current, expected_revision:Number(revision)};
+  const controls = [...panel.querySelectorAll("button:enabled, select:enabled")];
+  pendingReleases.add(pid);
+  document.getElementById("toast")?.classList.add("hidden");
+  panel.setAttribute("aria-busy", "true");
+  controls.forEach(control => control.disabled = true);
+  let intent, written = false;
   try {
-    await api("POST", `/projects/${state.pid}/releases`, {
-      prompt_version_id: document.getElementById("rel-pv").value,
-      report_ref: document.getElementById("rel-rep").value, mode });
-    toast(mode === "active" ? "已正式采用（指针已更新）" : "已保存为试用，不影响正式指针");
-    route();
-  } catch (e) { toast(errText(e), true); }
+    if (rollback || (!trial && (panel.dataset.version !== version || panel.dataset.report !== report))) {
+      const ok = await uiConfirm({tone:"warn", title:rollback ? "确认回滚" : "确认正式采用",
+        okText:rollback ? "确认回滚" : "确认采用",
+        message:`当前：${from}\n目标：${to}\n目标报告：${report}\n将切换正式使用的提示词与模型配置，保留原记录。`});
+      if (!ok || !live()) return;
+    }
+    intent = releaseIntent(path, payload);
+    const saved = await api("POST", path, payload, {"Idempotency-Key":intent.key});
+    written = true;
+    const snapshot = await api("GET", `/projects/${pid}/releases`);
+    const actual = trial ? snapshot.history.find(row => row.id === saved.id && row.status === "trial") : snapshot.current;
+    if (!actual || actual.id !== saved.id || actual.prompt_version_id !== version || actual.report_ref !== report) {
+      throw new Error("当前记录与提交结果不一致，请刷新查看最新使用版本。");
+    }
+    intent.clear();
+    if (!live()) return;
+    const note = saved.idempotent ? (trial ? "已核对试用记录，没有重复发布。" : `已核对：正在使用${to}，没有重复发布。`) :
+      trial ? "已保存试用，不会切换正式版本。" : rollback ? `已回滚到${to}。` : `已正式采用${to}。`;
+    await route();
+    if (state.pid === pid && location.hash === `#/proj/${pid}/usage`) toast(note);
+  } catch (error) {
+    const rejected = !written && error.body?.code && error.body.code !== "INTERNAL";
+    if (rejected) intent?.clear();
+    if (!live()) return;
+    const note = rejected ? errText(error) : "尚未确认操作结果。请刷新核对，或按原选择重试，不会重复发布。";
+    if (rejected) {
+      try { await route(); } catch (_) { /* keep the original server rejection visible */ }
+    }
+    if (state.pid !== pid || location.hash !== `#/proj/${pid}/usage`) return;
+    const status = document.getElementById("release-note");
+    if (status) status.textContent = note;
+    toast(note, true);
+  } finally {
+    pendingReleases.delete(pid);
+    if (live()) {
+      controls.forEach(control => control.disabled = false);
+      panel.removeAttribute("aria-busy");
+      button.focus();
+    }
+  }
 }
 async function sendFeedback() {
   try {

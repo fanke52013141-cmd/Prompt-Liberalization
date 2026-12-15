@@ -15,7 +15,7 @@ def bind(data,run,ids):
 
 
 def test_same_task_new_project_uses_next_slot_with_fresh_sources(client):
-    first=setup_project_with_data(client);second=setup_project_with_data(client)
+    first=setup_project_with_data(client, demo=True);second=setup_project_with_data(client, demo=True)
     add_batch(client,second)
     first_run=locked(client,first);second_run=locked(client,second)
     one=bind(first,first_run,fixture_batch_ids(get_db(),first['pid']))
@@ -28,7 +28,7 @@ def test_same_task_new_project_uses_next_slot_with_fresh_sources(client):
 
 
 def test_cancel_delete_and_reopen_preserve_spent_family_budget(client):
-    first=setup_project_with_data(client);run=locked(client,first);db=get_db()
+    first=setup_project_with_data(client, demo=True);run=locked(client,first);db=get_db()
     one=bind(first,run,fixture_batch_ids(db,first['pid']))
     from prompt_lib.runs import AcceptanceService
     AcceptanceService(db).cancel(run['id'])
@@ -39,14 +39,14 @@ def test_cancel_delete_and_reopen_preserve_spent_family_budget(client):
         assert reopened.one('SELECT COUNT(*) FROM exam_family_slots')[0]==1
     finally:
         reopened._conn.close()
-    second=setup_project_with_data(client);next_run=locked(client,second)
+    second=setup_project_with_data(client, demo=True);next_run=locked(client,second)
     two=bind(second,next_run,fixture_batch_ids(db,second['pid']))
     assert two['family_index']==2 and two['alpha_threshold']==.0125
     assert db.one('SELECT job_id FROM exam_family_slots WHERE slot_index=1')[0]==one['id']
 
 
 def test_legacy_jobs_backfill_once_without_rewriting_bound_evidence(client):
-    data=setup_project_with_data(client);run=locked(client,data);db=get_db()
+    data=setup_project_with_data(client, demo=True);run=locked(client,data);db=get_db()
     job=bind(data,run,fixture_batch_ids(db,data['pid']))
     # Emulate an older binding that did not carry a family identifier.
     binding=json.loads(job['binding_json']);binding['test_sequence'].pop('family_id')
@@ -64,7 +64,7 @@ def test_legacy_jobs_backfill_once_without_rewriting_bound_evidence(client):
 
 def test_different_task_structures_can_be_linked_without_rewriting_history(client):
     from prompt_lib.exam_families import family_for,allocate,view
-    first=setup_project_with_data(client)
+    first=setup_project_with_data(client, demo=True)
     second=ProjectsService().create('不同字段但同一业务','','article_title')
     db=get_db();pid2=second['id']
     with db.tx() as conn:
@@ -98,7 +98,7 @@ def test_different_task_structures_can_be_linked_without_rewriting_history(clien
 def test_explicit_link_shares_source_exposure_across_different_input_shapes(client,split):
     from prompt_lib.exam_families import view,link
     from prompt_lib.core import canonical_hash,new_id,now_iso
-    first=setup_project_with_data(client)
+    first=setup_project_with_data(client, demo=True)
     run=locked(client,first)  # Actually expose development materials.
     db=get_db()
     second=ProjectsService(db).create('输入字段改变后的同一业务','','article_title')

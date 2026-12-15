@@ -24,7 +24,7 @@ def _wait_state(client, getter, want, timeout=30):
 
 
 def test_full_loop_case_to_feedback(client):
-    s = setup_project_with_data(client)
+    s = setup_project_with_data(client, demo=True)
     pid = s["pid"]
 
     # 1) 准备度随依赖推进（P02）
@@ -32,7 +32,7 @@ def test_full_loop_case_to_feedback(client):
     assert rd["state"] in ("rubric_ready", "judge_ready", "experiment_ready")
 
     # 2) 探索模式运行（允许无审计评价器：允许退回人工评价继续探索）
-    run = start_run(client, pid, s["prompt_id"], s["rubric_id"],
+    run = start_run(client, pid, s["prompt_id"], s["rubric_id"], final_source='demo',
                     dev_ids=s["item_ids"][:6], max_candidates=2)
     assert run["state"] == "completed", run
     assert run["stop_reason"] in ("candidate_found", "no_improvement")
@@ -103,9 +103,9 @@ def test_full_loop_case_to_feedback(client):
 
 def test_trial_then_verified_adopt_replaces_pointer(client):
     """试用不覆盖正式指针；verified报告可采用并更新指针（TC048）。"""
-    s = setup_project_with_data(client)
+    s = setup_project_with_data(client, demo=True)
     pid = s["pid"]
-    run = start_run(client, pid, s["prompt_id"], s["rubric_id"],
+    run = start_run(client, pid, s["prompt_id"], s["rubric_id"], final_source='demo',
                     dev_ids=s["item_ids"][:6], max_candidates=2)
     assert run["state"] == "completed"
     target = "baseline" if run["stop_reason"] == "no_improvement" \

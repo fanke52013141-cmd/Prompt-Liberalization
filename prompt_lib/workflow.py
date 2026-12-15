@@ -18,7 +18,15 @@ class WorkflowService:
         from .domain import ProjectsService
         from prompt_core.content_protocol import content_protocol
         project = ProjectsService(self.db).get(pid)
-        rubric = self.db.one("SELECT * FROM rubrics WHERE project_id=? AND status='published' ORDER BY version_no DESC LIMIT 1", (pid,))
+        from .inspector import Inspector
+        inspector = Inspector(self.db).workflow_context(pid, project["contract"])
+        binding = inspector["binding"]
+        opted_in = bool(inspector["draft_hash"] or binding)
+        if binding:
+            rubric = self.db.one("SELECT * FROM rubrics WHERE project_id=? AND id=? AND status='published'",
+                                 (pid, inspector["rubric_id"]))
+        else:
+            rubric = self.db.one("SELECT * FROM rubrics WHERE project_id=? AND status='published' ORDER BY version_no DESC LIMIT 1", (pid,))
         protocol = content_protocol(json.loads(rubric['schema_json'])) if rubric else None
         rubric_id = rubric['id'] if rubric else None
         from .task_protocol import goal_requires_confirmation
@@ -29,7 +37,9 @@ class WorkflowService:
         runs = [dict(row) for row in self.db.query('SELECT * FROM runs WHERE project_id=? ORDER BY created_at DESC,id DESC', (pid,))]
         for run in runs:
             run['snapshot'] = json.loads(run['snapshot_json'])
-        relevant = [run for run in runs if run['snapshot'].get('rubric_id') == rubric_id]
+        relevant = [run for run in runs if run['snapshot'].get('rubric_id') == rubric_id
+                    and run['snapshot'].get('inspector_binding') == binding
+                    and (not opted_in or inspector["current"])]
         latest = relevant[0] if relevant else None
         # A later baseline measurement is independent of the search cycle. Keep
         # its report/decision reachable until another search or protocol replaces it.
@@ -55,7 +65,16 @@ class WorkflowService:
                 tasks.append({'kind': 'run', 'run_id': run['id'], 'state': run['state'], 'error': run['error'],
                               'step': 'baseline' if baseline_only(run['snapshot']) else 'optimize', 'page': 'run/' + run['id']})
         prepared = bool(prompts and (project['contract'].get('goal') or protocol and protocol['goal']))
-        criteria = bool(dev and manifest and protocol and not goal_pending)
+        criteria = bool(dev and manifest and not goal_pending and
+                        (inspector["current"] if opted_in else protocol))
+        if opted_in:
+            criteria_note = ("任务草稿待确认或放弃。" if inspector["draft_hash"] else
+                             f"专业契约 v{binding['version']} 已冻结，按该版本测评。" if criteria else
+                             "专业契约已过期，请核对材料和目标后确认新版。")
+        else:
+            criteria_note = ("目标已变化，请确认并发布新协议；旧报告保留原目标" if goal_pending else
+                             f"练习案例{dev}条；统一内容协议已发布" if criteria else
+                             "请准备练习案例、冻结用途并发布统一评价协议；历史均分标准仍可查看")
         baseline_done = bool(criteria and latest and latest['baseline_detail_json'] not in ('', '{}'))
         optimized = bool(cycle and cycle['state'] == 'completed')
         no_candidate = optimized and not eligible
@@ -65,7 +84,7 @@ class WorkflowService:
              'explain':f'已有{prompts}个提示词版本；目标已填写' if prepared else '需要在用提示词和明确目标', 'action':'填写目标与在用提示词'},
             {'key':'confirm_eval', 'name':'准备例子并确认怎么评', 'done':criteria, 'page':'evaluate',
              'why':'区分练习、比较和新验证来源，并冻结可执行的可用门槛。', 'then':'用相同标准看清原版问题。',
-             'explain':'目标已变化，请确认并发布新协议；旧报告保留原目标' if goal_pending else f'练习案例{dev}条；统一内容协议已发布' if criteria else '请准备练习案例、冻结用途并发布统一评价协议；历史均分标准仍可查看',
+             'explain':criteria_note,
              'action':'准备例子与评价协议'},
             {'key':'baseline', 'name':'看清原版的问题', 'done':baseline_done, 'page':'baseline',
              'why':'按本轮标准测原版，保留实际输入、输出和未知项。', 'then':'确认问题后开始搜索改进版本。',
@@ -90,6 +109,7 @@ class WorkflowService:
                    'waiting_human':'进入人工评审' if primary and primary['kind'] == 'exam' else '查看结果并决定是否继续',
                    'running':'查看正在运行的任务', 'queued':'查看等待中的任务', 'stopping':'查看停止进度', 'cancelling':'查看停止进度'}
         context_hash = canonical_hash({'rubric':rubric_id, 'run':cycle['snapshot_hash'] if cycle else None,
+                                       **({'inspector': inspector} if opted_in else {}),
                                        'goal_revision':project['contract'].get('goal_revision',0),
                                        'current_release':current['id'] if current else None,
                                        'revision':current['revision'] if current else None})
@@ -98,7 +118,7 @@ class WorkflowService:
                 'next_page':primary['page'] if primary else current_step['page'], 'active_task':primary,
                 'outstanding_tasks':tasks, 'run_id':cycle['id'] if cycle else None,
                 'report_id':report['id'] if report else None, 'protocol':protocol, 'rubric_id':rubric_id,
-                'goal_confirmation_required':goal_pending,
+                'inspector_binding':binding, 'goal_confirmation_required':goal_pending,
                 'has_eligible_candidates':bool(eligible), 'decision':dict(decision) if decision else None,
                 'context_hash':context_hash, 'complete':all(step['done'] for step in steps)}
 
@@ -138,7 +158,8 @@ class WorkflowService:
                     if not report or report['run_id'] != run['id'] or report['candidate_ref'] != ref:
                         raise BizError('REPORT_MISMATCH', '报告必须属于本轮运行和所选候选', status=409)
                 release = ReleaseService(self.db)._adopt(pid, ref, report_ref,
-                    'active' if kind == 'adopt' else 'trial', model_config=run['snapshot']['models']['generation'])
+                    'active' if kind == 'adopt' else 'trial', model_config=run['snapshot']['models']['generation'],
+                    deduplicate=True)
                 release_ref = release['id']
             record_id = new_id('choice')
             conn.execute('INSERT INTO workflow_decisions VALUES(?,?,?,?,?,?,?,?,?)',

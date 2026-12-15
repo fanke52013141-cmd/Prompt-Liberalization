@@ -14,8 +14,17 @@ def bind_exam(db, run, baseline, candidate, contract, batch_item_ids=None):
                "candidate_hash": candidate["hash"]}
     with db.tx() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        from .inspector import Inspector
         existing = conn.execute("SELECT * FROM acceptance_jobs WHERE run_id=? AND candidate_ref=?",
                                 (run["id"], candidate["id"])).fetchone()
+        # Resuming cannot spend another exposure slot or select any new case.
+        # Do not strand an in-progress blind review when the next draft opens.
+        _, brief = Inspector(db).bind(
+            run["project_id"], run["snapshot"], verify=True, budget=run.get("budget"),
+            batch_item_ids=batch_item_ids, resume=existing is not None,
+            frozen_exam=json.loads(existing["contract_json"]) if existing else None)
+        if brief is not None:
+            contract = dict(contract, inspector_brief=brief)
         if existing:
             stored_binding = json.loads(existing['binding_json'])
             if 'batch_item_ids' in stored_binding:
@@ -38,6 +47,8 @@ def bind_exam(db, run, baseline, candidate, contract, batch_item_ids=None):
             manifest = json.loads(existing["manifest_json"])
             if canonical_hash(manifest) != existing["manifest_hash"]:
                 raise BizError("EXAM_MANIFEST_INVALID", "考试清单校验失败", status=409)
+            from .evidence import bound_rows, preflight_exam
+            preflight_exam(db, run, bound_rows(db, existing))
             return dict(existing)
         if batch_item_ids is None:
             raise BizError('EXAM_BATCH_REQUIRED', '新考试必须明确选择来源；请到第五步选择本批次成员', status=422)
@@ -50,7 +61,14 @@ def bind_exam(db, run, baseline, candidate, contract, batch_item_ids=None):
                                      (run['project_id'],)).fetchone()
                 raise BizError('EXAM_BATCH_INVALID', '批次包含非本项目、未封存或已消费的材料',
                                field_errors={'bound_report':prior['id'],'bound_candidate':prior['candidate_ref']} if prior else {}, status=409)
-            sources = {row['item_id']:conn.execute('SELECT source_group_id FROM dataset_items WHERE id=?',(row['item_id'],)).fetchone()[0] for row in rows}
+            from .dataset_policy import evidence_partition
+            open_items = conn.execute(
+                "SELECT i.* FROM dataset_items i JOIN sealed_artifacts a ON a.item_id=i.id "
+                "WHERE i.project_id=? AND a.project_id=i.project_id AND a.access_state='sealed'",
+                (run["project_id"],)).fetchall()
+            if len(open_items) != len(rows) or any(item["split"] != "sealed_test" for item in open_items):
+                raise BizError("SEALED_ARTIFACT_INVALID", "封存材料缺少有效来源或用途，请核查数据。", status=409)
+            sources = evidence_partition(conn, run["project_id"], open_items)["groups"]
             selected_sources = {sources[i] for i in selected}
             if any(sources[row['item_id']] in selected_sources and row['item_id'] not in selected for row in rows):
                 raise BizError('EXAM_BATCH_SOURCE_INCOMPLETE', '同源封存材料必须整体绑定，不能将同一来源留到下一批', status=409)
@@ -68,6 +86,8 @@ def bind_exam(db, run, baseline, candidate, contract, batch_item_ids=None):
         if any(item is None for item in items):
             raise BizError("SEALED_ARTIFACT_INVALID", "封存材料缺少来源记录，请核查数据后继续", status=409)
         require_independent(conn, run["project_id"], items)
+        from .evidence import preflight_exam
+        preflight_exam(db, run, items)
         groups = {}
         for row, item in zip(rows, items):
             payload = material(conn, item)
@@ -75,7 +95,7 @@ def bind_exam(db, run, baseline, candidate, contract, batch_item_ids=None):
                 source = conn.execute("SELECT source_group_id FROM dataset_items WHERE id=?", (row["item_id"],)).fetchone()
                 payload["source_group_id"] = source[0] if source else None
             artifact = {**payload, "item_id": row["item_id"], "sha256": row["sha256"]}
-            groups.setdefault(payload.get("source_group_id") or "unknown_source", []).append(artifact)
+            groups.setdefault(sources[row["item_id"]], []).append(artifact)
         rng = random.Random(run["snapshot"].get("seed", 20260927))
         manifest = [rng.choice(sorted(group, key=lambda item: item["item_id"]))
                     for _, group in sorted(groups.items())]

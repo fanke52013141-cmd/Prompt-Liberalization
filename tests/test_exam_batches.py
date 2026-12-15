@@ -14,7 +14,7 @@ from prompt_lib.runs import AcceptanceService
 
 
 def locked(client, data):
-    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'],
+    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'], final_source='demo',
                     max_candidates=0, dev_ids=data['item_ids'][:1])
     response = client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id': 'baseline'})
     assert response.status_code == 200, response.text
@@ -24,6 +24,7 @@ def locked(client, data):
 def add_batch(client, data, count=2):
     items = make_items(count, prefix='batch2_', group_prefix='batch2_')
     for index, item in enumerate(items):
+        item['origin'] = 'synthetic'
         item['runtime_input']['question'] = f'第二轮独立业务来源 {index}'
     import_items(client, data['pid'], items)
     service = DataService(get_db())
@@ -33,7 +34,7 @@ def add_batch(client, data, count=2):
 
 
 def test_second_round_uses_only_new_batch_and_keeps_old_report(client):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     run = locked(client, data)
     first = accept_service_fixture(AcceptanceService(), run['id'])
     db = get_db()
@@ -55,7 +56,7 @@ def test_second_round_uses_only_new_batch_and_keeps_old_report(client):
 
 
 def test_reimported_old_exam_input_is_not_a_new_batch(client):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     run = locked(client, data)
     accept_service_fixture(AcceptanceService(), run['id'])
     duplicate = make_items(12)[10]
@@ -67,7 +68,7 @@ def test_reimported_old_exam_input_is_not_a_new_batch(client):
 
 
 def test_bound_but_cancelled_exam_spends_sequence_and_sources(client):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     run = locked(client, data)
     db = get_db()
     baseline = PromptService(db).get(data['prompt_id'])
@@ -82,7 +83,7 @@ def test_bound_but_cancelled_exam_spends_sequence_and_sources(client):
 
 
 def test_upgrade_recovers_exam_content_exposure_from_bound_manifest(client):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     run = locked(client, data)
     accept_service_fixture(AcceptanceService(), run['id'])
     db = get_db()
@@ -111,7 +112,8 @@ def test_actual_report_decision_uses_spent_threshold_not_fixed_point_zero_five(c
 
     first = complete(run, view)
     assert first['stats']['measurement']['worst_case']['p'] == .015625
-    assert first['decision'] == 'verified_improvement'
+    assert first['decision'] == 'trial_improvement'
+    assert first['formal_eligible'] is False
     add_batch(client, data, count=7)
     response = client.post(f"/workflow-api/v1/projects/{data['pid']}/runs", json=run['snapshot'])
     assert response.status_code == 202, response.text
@@ -126,7 +128,7 @@ def test_actual_report_decision_uses_spent_threshold_not_fixed_point_zero_five(c
 
 
 def test_explicit_batch_preserves_prepared_future_material_and_survives_resume(client):
-    data=setup_project_with_data(client)
+    data=setup_project_with_data(client, demo=True)
     run=locked(client,data)
     db=get_db();before={r[0] for r in db.query("SELECT item_id FROM sealed_artifacts WHERE access_state='sealed'")}
     add_batch(client,data)
@@ -148,7 +150,7 @@ def test_explicit_batch_preserves_prepared_future_material_and_survives_resume(c
 
 @pytest.mark.parametrize('ids',[[],['missing'],['missing','missing']])
 def test_invalid_explicit_batch_never_consumes_material(client,ids):
-    data=setup_project_with_data(client);run=locked(client,data);db=get_db()
+    data=setup_project_with_data(client, demo=True);run=locked(client,data);db=get_db()
     base=PromptService(db).get(data['prompt_id'])
     with pytest.raises(BizError):
         bind_exam(db,run,base,base,ProjectsService(db).get(data['pid'])['contract'],ids)
@@ -157,8 +159,10 @@ def test_invalid_explicit_batch_never_consumes_material(client,ids):
 
 
 def test_same_source_must_be_whole_and_metadata_has_no_raw_text(client):
-    data=setup_project_with_data(client);db=get_db()
+    data=setup_project_with_data(client, demo=True);db=get_db()
     items=make_items(2,prefix='siblings',group_prefix='siblings')
+    for item in items:
+        item['origin'] = 'synthetic'
     items[0]['source_group_id']=items[1]['source_group_id']='same-event'
     items[0]['runtime_input']['question']='private future A'
     items[1]['runtime_input']['question']='private future B'
@@ -178,7 +182,7 @@ def test_same_source_must_be_whole_and_metadata_has_no_raw_text(client):
 
 
 def test_explicit_batch_api_report_is_idempotent_but_cannot_change_members(client):
-    data=setup_project_with_data(client);run=locked(client,data)
+    data=setup_project_with_data(client, demo=True);run=locked(client,data)
     items=client.get(f"/workflow-api/v1/projects/{data['pid']}/exam-materials").json()['items']
     selected=[items[0]['id']]
     response=client.post(f"/workflow-api/v1/runs/{run['id']}/accept",json={'batch_item_ids':selected})
@@ -195,7 +199,7 @@ def test_explicit_batch_api_report_is_idempotent_but_cannot_change_members(clien
 
 
 def test_new_exam_without_explicit_members_fails_before_consumption(client):
-    data=setup_project_with_data(client);run=locked(client,data);db=get_db()
+    data=setup_project_with_data(client, demo=True);run=locked(client,data);db=get_db()
     before=db.one('SELECT COUNT(*) FROM ledger')[0]
     response=client.post(f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code==422 and response.json()['code']=='EXAM_BATCH_REQUIRED'

@@ -131,14 +131,11 @@ def test_ordinal_calibration_does_not_admit_severe_detector(client):
                      (json.dumps(snapshot), canonical_hash(snapshot), run['id']))
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id': 'baseline'}).status_code == 200
     response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
-    assert response.status_code == 202, response.text
-    report = response.json()
-    assert report['gates']['评价器准入']['result'] == '通过'
-    assert report['gates']['严重错误门槛']['result'] == '需人工复核'
-    assert '独立人工金标' in report['gates']['严重错误门槛']['detail']
-    assert report['stats']['severe_upper_bound_95'] is None
-    assert report['stats']['evaluator_evidence']['severe_admitted'] is False
-    assert not report['eligibility'].startswith('可正式采用')
+    assert response.status_code == 422, response.text
+    assert response.json()['code'] == 'SEVERE_JUDGE_NOT_ADMITTED'
+    assert get_db().one("SELECT count(*) FROM acceptance_jobs")[0] == 0
+    assert get_db().one("SELECT count(*) FROM ledger WHERE phase='acceptance'")[0] == 0
+    assert get_db().one("SELECT count(*) FROM sealed_artifacts WHERE access_state='sealed'")[0] == 2
 
 
 def test_connection_identity_changes_but_credential_rotation_preserves_calibration(client):

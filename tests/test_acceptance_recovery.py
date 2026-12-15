@@ -13,7 +13,7 @@ from prompt_lib.db import DB, get_db
 
 @pytest.mark.parametrize("interruption", ["after_binding", "third_output", "before_report", "before_completion"])
 def test_acceptance_recovers_bound_manifest_and_completed_calls(client, monkeypatch, interruption):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     run, _ = _complete_run_with_kept(client, data)
     db = get_db()
     actual_generate = runs.generate_once
@@ -75,8 +75,8 @@ def test_acceptance_recovers_bound_manifest_and_completed_calls(client, monkeypa
 
 
 def test_exam_budget_pause_increase_and_resume_via_api(client):
-    data = setup_project_with_data(client)
-    run = start_run(client, data["pid"], data["prompt_id"], data["rubric_id"],
+    data = setup_project_with_data(client, demo=True)
+    run = start_run(client, data["pid"], data["prompt_id"], data["rubric_id"], final_source='demo',
                     dev_ids=data["item_ids"][:2], max_candidates=0,
                     budget={"mode": "token", "total_limit": 1000000,
                             "search_limit": 900000, "acceptance_limit": 500})
@@ -104,7 +104,7 @@ def test_exam_budget_pause_increase_and_resume_via_api(client):
 
 
 def test_startup_recovers_running_exam_without_reopening_consumed_cases(client):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     run, _ = _complete_run_with_kept(client, data)
     from prompt_lib.acceptance_jobs import bind_exam
     from prompt_lib.domain import PromptService, ProjectsService
@@ -125,7 +125,7 @@ def test_startup_recovers_running_exam_without_reopening_consumed_cases(client):
 
 
 def test_cancel_during_generation_preserves_output_and_prevents_next_request(client, monkeypatch):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     run, _ = _complete_run_with_kept(client, data)
     db = get_db()
     actual_generate = runs.generate_once

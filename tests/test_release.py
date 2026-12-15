@@ -14,6 +14,10 @@ def isolate_severity_gate_for_release_pointer_tests(monkeypatch):
     # These tests exercise release pointers/configuration. Real audit evidence
     # is exercised by test_severity_audit_execution and human_acceptance.
     monkeypatch.setattr('prompt_lib.judge_binding.severe_admitted_for',lambda *args:True)
+    # Pointer-only tests use hand-inserted reports with no exam, isolated here.
+    # Unpatched /releases, /rollback, real HTTP loopback and mixed data paths
+    # are covered in test_evidence_scope.py and test_human_acceptance.py.
+    monkeypatch.setattr('prompt_lib.runs.require_business_proof', lambda *args: None)
 
 
 def _insert_report(pid, prompt_id, decision):

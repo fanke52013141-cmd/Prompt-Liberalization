@@ -12,7 +12,7 @@ from prompt_lib.domain import DataService
 
 def setup_learning(client,monkeypatch):
     data,captured=prepare(client,monkeypatch)
-    run=start_run(client,data['pid'],data['prompt_id'],data['rubric_id'],max_candidates=0,dev_ids=data['item_ids'][:1])
+    run=start_run(client,data['pid'],data['prompt_id'],data['rubric_id'], final_source='demo',max_candidates=0,dev_ids=data['item_ids'][:1])
     client.post(f"/workflow-api/v1/runs/{run['id']}/lock",json={'candidate_id':'baseline'})
     report=accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept").json()
     path=f"/workflow-api/v1/projects/{data['pid']}/reports/{report['id']}/learning"

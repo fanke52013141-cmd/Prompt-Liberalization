@@ -69,8 +69,8 @@ def test_complete_run_pauses_for_reconciliation_and_resumes_same_observations(cl
 @pytest.mark.parametrize('failed_role', ['generation', 'evaluation'])
 @pytest.mark.parametrize('resolution', ['response', 'not_accepted', 'retry'])
 def test_exam_pauses_without_report_and_resumes_same_bound_cases(client, monkeypatch, failed_role, resolution):
-    data = setup_project_with_data(client)
-    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'],
+    data = setup_project_with_data(client, demo=True)
+    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'], final_source='demo',
                     dev_ids=data['item_ids'][:2], max_candidates=0)
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id': 'baseline'}).status_code == 200
     factory = engine._get_provider

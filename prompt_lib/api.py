@@ -6,10 +6,10 @@
 import json
 import uuid
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 
 from .core import BizError, canonical_hash
 from .db import get_db
@@ -33,8 +33,9 @@ def create_app(web_dir: str) -> FastAPI:
     _seed()
 
     @app.on_event('shutdown')
-    def drain_severity_audits():
+    def drain_workers():
         from .severity_audits import SeverityAudits
+        RunService.drain_workers()
         SeverityAudits.drain_workers()
 
     @app.exception_handler(BizError)
@@ -108,6 +109,26 @@ def _routes(app: FastAPI):
     @app.put(API + "/projects/{pid}/goal")
     def update_goal(pid: str, body: GoalIn):
         return ProjectsService().update_goal(pid, body.goal)
+
+    @app.get(API + "/projects/{pid}/inspector")
+    def inspector_view(pid: str):
+        from .inspector import Inspector
+        return Inspector().view(pid)
+
+    @app.post(API + "/projects/{pid}/inspector/draft")
+    def inspector_draft(pid: str, body: dict):
+        from .inspector import Inspector
+        return Inspector().save(pid, body)
+
+    @app.post(API + "/projects/{pid}/inspector/confirm")
+    def inspector_confirm(pid: str, body: dict):
+        from .inspector import Inspector
+        return Inspector().confirm(pid, body)
+
+    @app.post(API + "/projects/{pid}/inspector/discard")
+    def inspector_discard(pid: str, body: dict):
+        from .inspector import Inspector
+        return Inspector().discard(pid, body)
 
     @app.get(API + "/projects/{pid}/progress")
     def progress(pid: str):
@@ -191,25 +212,33 @@ def _routes(app: FastAPI):
         proj = ProjectsService().get(rep["project_id"])
         rel = ReleaseService()
         cur = rel.current(rep["project_id"])
-        if cur and cur["prompt_version_id"] == cand["id"]:
+        from .evidence import execution_export
+        execution = execution_export(get_db(), rep, cand)
+        if (cur and cur["prompt_version_id"] == cand["id"] and cur["report_ref"] == rep["id"]
+                and rep["formal_eligible"] and execution["available"]):
             status = "正式采用（active）"
         else:
             trials = [h for h in rel.history(rep["project_id"])
                       if h["prompt_version_id"] == cand["id"] and h["status"] == "trial"]
             status = "试用（未验证指针）" if trials else "未采用（仅验证记录）"
         return {
-            "package_version": "1.0",
+            "package_version": "1.1", "execution": execution,
             "generated_at": rep["created_at"],
             "task": {"name": proj["name"], "type": proj["task_type"],
                      "evaluation_unit": proj["contract"].get("evaluation_unit"),
                      "runtime_fields": proj["contract"].get("runtime_fields")},
             "prompt": {"name": cand["name"], "version_no": cand["version_no"],
                        "body": cand["body"], "variables": cand["variables"],
+                       "frozen_segments": [{k: part[k] for k in ("name", "text") if k in part}
+                                           for part in cand["frozen_segments"]],
                        "hash": cand["hash"]},
             "baseline": {"name": base["name"], "version_no": base["version_no"],
                          "hash": base["hash"]},
             "verification": {"report_id": rep["id"], "decision": rep["decision"],
-                             "eligibility": rep.get("eligibility", ""),
+                             "evidence_grade": rep["evidence_grade"], "evidence_note": rep["evidence_note"],
+                             "formal_eligible": rep["formal_eligible"] and execution["available"],
+                             "eligibility": rep["eligibility"] if rep["formal_eligible"] and execution["available"]
+                             else "不可据此正式采用，仅作参考",
                              "diff": rep["stats"].get("diff"),
                              "group_n": rep["stats"].get("group_n"),
                              "scope_note": "验证仅针对已记录配置与考题来源范围；"
@@ -227,60 +256,8 @@ def _routes(app: FastAPI):
 
     @app.post(API + "/projects/{pid}/imports/preview")
     def import_preview(pid: str, body: ImportIn):
-        batch = DataService().preview_import(pid, body.source_name, body.fmt, body.content,
-                                             body.field_map)
-        # 保存有效行到受限区供提交复核
-        items = _batch_valid_items(pid, body.fmt, body.content, batch["preview_hash"])
-        DataService().store_source(batch["id"], batch["preview_hash"], items)
-        return batch
-
-    def _batch_valid_items(pid, fmt, content, preview_hash):
-        """重放预览逻辑取有效行（与 preview_import 相同校验）。"""
-        import io, csv
-        contract = ProjectsService().get(pid)["contract"]
-        runtime_names = [f["name"] for f in contract.get("runtime_fields", [])]
-        required = [f["name"] for f in contract.get("runtime_fields", []) if f.get("required", True)]
-        rows, valid, seen = [], [], set()
-        if fmt == "jsonl":
-            for line in content.splitlines():
-                line = line.strip()
-                if line:
-                    try:
-                        rows.append(json.loads(line))
-                    except Exception:
-                        pass
-        elif fmt == "csv":
-            for raw in csv.DictReader(io.StringIO(content)):
-                row = {}
-                for col, val in raw.items():
-                    if col is None:
-                        continue
-                    if col in ("case_id", "source_group_id", "origin", "scene_tags"):
-                        row[col] = val
-                    elif col.startswith("runtime:"):
-                        row.setdefault("runtime_input", {})[col.split(":", 1)[1]] = val
-                    elif col.startswith("eval:"):
-                        row.setdefault("evaluation_only", {})[col.split(":", 1)[1]] = val
-                    else:
-                        row.setdefault("runtime_input", {})[col] = val
-                rows.append(row)
-        for row in rows:
-            case_id = str(row.get("case_id") or "").strip()
-            ri = row.get("runtime_input") or {}
-            if not case_id or case_id in seen:
-                continue
-            if any(not str(ri.get(f) or "").strip() for f in required):
-                continue
-            if any(f not in runtime_names for f in ri):
-                continue
-            seen.add(case_id)
-            valid.append({"case_id": case_id,
-                          "source_group_id": str(row.get("source_group_id") or case_id),
-                          "origin": row.get("origin") or "real",
-                          "scene_tags": row.get("scene_tags") or "",
-                          "runtime_input": ri,
-                          "evaluation_only": row.get("evaluation_only") or {}})
-        return valid
+        return DataService().preview_import(pid, body.source_name, body.fmt, body.content,
+                                            body.field_map)
 
     class CommitIn(BaseModel):
         exclude_case_ids: list[str] = []
@@ -292,6 +269,10 @@ def _routes(app: FastAPI):
     @app.get(API + "/projects/{pid}/items")
     def items(pid: str, split: str | None = None, page: int = 1, size: int = 50):
         return DataService().list_items(pid, split, page, size)
+
+    @app.get(API + "/projects/{pid}/group-plan")
+    def group_plan(pid: str):
+        return DataService().group_metadata(pid)
 
     class GroupsIn(BaseModel):
         assignments: dict
@@ -587,10 +568,12 @@ def _routes(app: FastAPI):
     class CalibrateIn(BaseModel):
         build_refs: list[str]
         audit_refs: list[str]
+        confirm_recheck_calls: StrictInt | None = None
 
     @app.post(API + "/judges/{jid}/calibrate")
     def judge_calibrate(jid: str, body: CalibrateIn):
-        return JudgeService().calibrate(jid, body.build_refs, body.audit_refs)
+        kwargs = {} if body.confirm_recheck_calls is None else {"confirm_recheck_calls": body.confirm_recheck_calls}
+        return JudgeService().calibrate(jid, body.build_refs, body.audit_refs, **kwargs)
 
     # ---------------- 运行 P10/P11
     @app.post(API + "/projects/{pid}/runs/validate")
@@ -601,19 +584,27 @@ def _routes(app: FastAPI):
     @app.post(API + "/projects/{pid}/runs", status_code=202)
     def run_create(pid: str, draft: dict, request: Request):
         key = request.headers.get("Idempotency-Key", "")
-        snap = RunService().validate_snapshot(pid, draft)
-        run = RunService().create_run(pid, snap, key)
+        service = RunService()
+        snap = service.validate_snapshot(pid, draft)
+        run = service.create_run(pid, snap, key)
         if run["state"] == "queued":
-            RunService().start(run["id"])
-        return run
+            service.start(run["id"])
+        return service.get(run["id"])
 
     @app.get(API + "/runs/{rid}")
     def run_get(rid: str, detail: bool = False):
         return RunService().get(rid, detail=detail)
 
+    def control_revision(body):
+        if body is None or body == {}:
+            return None  # Compatibility with existing explicit, bodyless requests.
+        if set(body) != {"revision"} or type(body["revision"]) is not int or body["revision"] < 0:
+            raise BizError("RUN_CONTROL_INVALID", "只可传入当前版本号；新增意见或改配置请新建运行。")
+        return body["revision"]
+
     @app.post(API + "/runs/{rid}/continue")
-    def run_continue(rid: str):
-        return RunService().continue_run(rid)
+    def run_continue(rid: str, body: dict | None = None):
+        return RunService().continue_run(rid, control_revision(body))
 
     @app.get(API + "/runs/{rid}/events")
     def run_events(rid: str, cursor: int = 0):
@@ -621,12 +612,11 @@ def _routes(app: FastAPI):
 
     @app.post(API + "/runs/{rid}/cancel")
     def run_cancel(rid: str, body: dict):
-        return RunService().cancel(rid, int(body.get("revision", 0)))
+        return RunService().cancel(rid, control_revision(body))
 
     @app.post(API + "/runs/{rid}/resume")
-    def run_resume(rid: str):
-        RunService().resume(rid)
-        return RunService().get(rid)
+    def run_resume(rid: str, body: dict | None = None):
+        return RunService().resume(rid, control_revision(body))
 
     @app.patch(API + "/runs/{rid}/budget")
     def run_budget_update(rid: str, body: dict):
@@ -700,9 +690,7 @@ def _routes(app: FastAPI):
 
     @app.get(API + '/projects/{pid}/exam-materials')
     def exam_materials(pid: str):
-        ProjectsService().get(pid)
-        rows=get_db().query("SELECT i.id,i.case_id,i.source_group_id,a.sha256 FROM sealed_artifacts a JOIN dataset_items i ON i.id=a.item_id WHERE a.project_id=? AND a.access_state='sealed' ORDER BY i.source_group_id,i.id",(pid,))
-        return {'items':[dict(row) for row in rows]}
+        return DataService().group_metadata(pid, exam=True)
 
     @app.get(API + '/projects/{pid}/exam-family')
     def exam_family_get(pid: str):
@@ -727,21 +715,49 @@ def _routes(app: FastAPI):
         prompt_version_id: str
         report_ref: str = ""
         mode: str = "active"
-        expected_revision: int | None = None
-        model_cfg: dict = {}
+        expected_revision: StrictInt | None = None
+        expected_current_release_id: str | None = None  # "" explicitly means no active version
+        model_cfg: dict = Field(default_factory=dict)
+        alternate_model: dict | None = Field(None, alias="model_config")
+        idempotency_key: str | None = None
+
+    class RollbackIn(BaseModel):
+        target_release_id: str
+        idempotency_key: str | None = None
+
+    def release_key(request, body):
+        keys = request.headers.getlist("Idempotency-Key")
+        if len(keys) > 1 or (keys and body.idempotency_key not in (None, keys[0])):
+            raise BizError("IDEMPOTENCY_KEY_INVALID", "一次操作只能使用一个提交标识。")
+        return keys[0] if keys else body.idempotency_key
 
     @app.post(API + "/projects/{pid}/releases", status_code=201)
-    def release_create(pid: str, body: ReleaseIn):
-        return ReleaseService().adopt(pid, body.prompt_version_id, body.report_ref, body.mode,
-                                      body.expected_revision, body.model_cfg or None)
+    def release_create(pid: str, body: ReleaseIn, request: Request, response: Response):
+        key = release_key(request, body)
+        config = body.model_cfg
+        # Legacy clients only supported model_cfg; don't silently change their trial model.
+        if key is not None and body.alternate_model is not None:
+            if "model_cfg" in body.model_fields_set and canonical_hash(config) != canonical_hash(body.alternate_model):
+                raise BizError("RELEASE_CONFIG_CONFLICT", "两个模型配置不一致，请只提交一种配置。", status=409)
+            config = body.alternate_model
+        result = ReleaseService().adopt(
+            pid, body.prompt_version_id, body.report_ref, body.mode,
+            body.expected_revision, config or None,
+            expected_current_release_id=body.expected_current_release_id,
+            idempotency_key=key)
+        if result.get("idempotent"):
+            response.status_code = 200
+        return result
 
     @app.get(API + "/projects/{pid}/releases")
     def release_list(pid: str):
-        return {"current": ReleaseService().current(pid), "history": ReleaseService().history(pid)}
+        # Derive both from one SQLite read, even during a concurrent change.
+        history = ReleaseService().history(pid)
+        return {"current": next((r for r in history if r["status"] == "active"), None), "history": history}
 
     @app.post(API + "/releases/{rid}/rollback")
-    def release_rollback(rid: str, body: dict):
-        return ReleaseService().rollback(rid, body["target_release_id"])
+    def release_rollback(rid: str, body: RollbackIn, request: Request):
+        return ReleaseService().rollback(rid, body.target_release_id, idempotency_key=release_key(request, body))
 
     @app.post(API + "/releases/{rid}/feedback", status_code=201)
     def release_feedback(rid: str, body: dict):

@@ -57,7 +57,17 @@ class HumanAcceptance:
     def rules(job):
         from prompt_core.evaluation import severity_rules
         try:
-            return severity_rules(json.loads(job['rubric_json']))
+            rules = severity_rules(json.loads(job['rubric_json']))
+            # Free-text Inspector constraints were explicitly frozen by the
+            # user. They must be citable in the blind review, not just visible.
+            brief = json.loads(job['contract_json']).get('inspector_brief') or {}
+            for text in brief.get('hard_constraints', []):
+                if text not in rules.values():
+                    key = 'inspector_' + canonical_hash(text)[:16]
+                    while key in rules:
+                        key += '_'
+                    rules[key] = text
+            return rules
         except ValueError as exc:
             raise BizError('SEVERITY_SCHEMA_INVALID', str(exc), status=422) from exc
 

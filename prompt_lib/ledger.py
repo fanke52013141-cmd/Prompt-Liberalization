@@ -2,7 +2,7 @@
 
 每次请求：logical_request_id + attempt_id。派发前以原子更新预留预计上限；
 成功写 actual 并释放差额；供应商已接收但响应丢失标 sent_unknown 保留潜在费用，
-不无限重试；价格未知时禁止金额硬预算，只允许明确 token 上限模式。
+无明确授权不重试；价格未知时禁止金额硬预算，只允许明确 token 上限模式。
 """
 from __future__ import annotations
 from decimal import Decimal, InvalidOperation
@@ -10,6 +10,7 @@ import json
 
 from .core import BizError, canonical_hash, new_id, now_iso
 from .db import DB
+from .search_limits import check_search_deadline
 
 
 class BudgetState:
@@ -92,29 +93,108 @@ class Ledger:
         self.db = db
 
     def public_attempts(self, run_id):
-        columns = "attempt_id,role,model,phase,status,request_hash,reserved_tokens,actual_in,actual_out,reserved_amount,actual_cost,currency,created_at,resolution_json,response_resolution_json,retry_authorization_json,retry_consumed"
-        return [dict(row) for row in self.db.query(f'SELECT {columns} FROM ledger WHERE run_id=? ORDER BY created_at,rowid', (run_id,))]
+        columns = ("attempt_id,logical_id,attempt_index,role,model,phase,status,request_hash,"
+                   "reserved_tokens,actual_in,actual_out,reserved_amount,actual_cost,currency,created_at,"
+                   "resolution_json,response_resolution_json,retry_authorization_json,retry_consumed,transport_json")
+        attempts = []
+        for row in self.db.query(f"SELECT {columns} FROM ledger WHERE run_id=? ORDER BY created_at,rowid",
+                                 (run_id,)):
+            attempt = dict(row)
+            meta = json.loads(attempt.pop("transport_json"))
+            # No invented supplier identifiers or retrospective delivery claims for legacy rows.
+            fallback = {"reserved": "reserved", "sent_unknown": "sent_unknown",
+                        "ok": "accepted", "usage_unknown": "accepted"}.get(row["status"], "legacy_failed")
+            attempt.update(dispatch_outcome=meta.get("outcome", fallback),
+                           provider_request_id=meta.get("provider_request_id", ""),
+                           http_status=meta.get("http_status"), error_code=meta.get("code"))
+            attempts.append(attempt)
+        return attempts
 
-    def completed_response(self, run_id, logical_id, request_hash, retry_authorization_id=None):
-        rows = self.db.query("SELECT status,request_hash,response_json FROM ledger WHERE run_id=? AND logical_id=? "
-                             "ORDER BY attempt_index DESC", (run_id, logical_id))
-        if any(row["request_hash"] != request_hash for row in rows):
-            raise BizError("CALL_IDENTITY_CONFLICT", "调用编号对应的请求内容已变化", status=409)
+    @staticmethod
+    def _grant(row):
+        if not row or row["status"] != "sent_unknown" or row["retry_consumed"]:
+            return None
+        try:
+            grant = json.loads(row["retry_authorization_json"] or "{}")
+        except (TypeError, ValueError):
+            return None
+        if (isinstance(grant, dict) and grant.get("kind") == "retry"
+                and grant.get("confirmed_possible_duplicate") is True
+                and grant.get("request_hash") == row["request_hash"]
+                and all(isinstance(grant.get(k), str) and grant[k].strip() for k in ("evidence", "reason"))):
+            return row["attempt_id"]
+        return None
+
+    @classmethod
+    def _dispatch_guard(cls, rows, request_hash, grant_id, *, role=None, model=None,
+                        phase=None, reserving=False):
+        """Check both before a replay and again under BEGIN IMMEDIATE before a send."""
+        expected = {"request_hash": request_hash, "role": role, "model": model, "phase": phase}
+        if any(row[k] != value for row in rows for k, value in expected.items() if value is not None):
+            raise BizError("CALL_IDENTITY_CONFLICT", "调用编号对应的请求内容或计费范围已变化", status=409)
+        latest = rows[0] if rows else None
+        if reserving and grant_id and cls._grant(latest) != grant_id:
+            raise BizError("RETRY_AUTHORIZATION_CONSUMED", "重试授权已使用或请求已变化，请刷新核对", status=409)
+        if any(row["status"] == "reserved" for row in rows):
+            code = "CALL_ALREADY_IN_FLIGHT" if reserving else "CALL_RESULT_UNCONFIRMED"
+            raise BizError(code, "相同调用尚在执行或待恢复，请勿重复派发", status=409)
         for row in rows:
             if row["status"] in ("ok", "usage_unknown") and row["response_json"]:
+                if reserving:
+                    raise BizError("CALL_ALREADY_COMPLETED", "相同调用已完成，请读取保存结果", status=409)
                 return json.loads(row["response_json"])
-        if any(row["status"] in ("reserved", "sent_unknown", "usage_unknown", "ok") for row in rows):
-            if retry_authorization_id and self.retry_authorization_id(run_id, logical_id) == retry_authorization_id:
+        # Missing receipts, including legacy paid calls, must never become an implicit retry.
+        if any(row["status"] != "failed" for row in rows):
+            if (grant_id and cls._grant(latest) == grant_id
+                    and all(row["status"] in ("failed", "sent_unknown") for row in rows)):
                 return None
             raise BizError("CALL_RESULT_UNCONFIRMED", "旧调用结果尚未确认，不能自动重复派发；请核对供应商记录", status=409)
+        if latest and json.loads(latest["resolution_json"] or "{}").get("kind") != "not_accepted":
+            # Replaying known failures must not reissue them while resuming a later interrupted step.
+            if reserving:
+                raise BizError("CALL_ALREADY_FAILED", "该次请求已失败，不自动重发", status=409)
+            return {"failure": json.loads(latest["transport_json"])}
         return None
+
+    def completed_response(self, run_id, logical_id, request_hash, retry_authorization_id=None,
+                           *, role=None, model=None, phase=None):
+        rows = self.db.query("SELECT * FROM ledger WHERE run_id=? AND logical_id=? "
+                             "ORDER BY attempt_index DESC", (run_id, logical_id))
+        return self._dispatch_guard(rows, request_hash, retry_authorization_id,
+                                    role=role, model=model, phase=phase)
 
     def retry_authorized(self, run_id, logical_id):
         return bool(self.retry_authorization_id(run_id, logical_id))
 
     def retry_authorization_id(self, run_id, logical_id):
-        row = self.db.one("SELECT attempt_id,status,retry_authorization_json,retry_consumed FROM ledger WHERE run_id=? AND logical_id=? ORDER BY attempt_index DESC LIMIT 1", (run_id, logical_id))
-        return row["attempt_id"] if row and row["status"] == "sent_unknown" and row["retry_authorization_json"] and not row["retry_consumed"] else None
+        row = self.db.one("SELECT attempt_id,status,request_hash,retry_authorization_json,retry_consumed "
+                          "FROM ledger WHERE run_id=? AND logical_id=? ORDER BY attempt_index DESC LIMIT 1",
+                          (run_id, logical_id))
+        return self._grant(row)
+
+    @staticmethod
+    def _check_dispatchable(conn, run_id):
+        run = conn.execute("SELECT state FROM runs WHERE id=?", (run_id,)).fetchone()
+        if run and run["state"] in ("stopping", "cancelled"):
+            raise BizError("RUN_CANCELLED", "运行已停止，不能新增调用或授权重试；旧调用仍可核账", status=409)
+        audit = conn.execute("SELECT state FROM severity_audits WHERE id=?", (run_id,)).fetchone()
+        if audit and audit["state"] in ("cancelled", "completed"):
+            raise BizError("AUDIT_STATE_INVALID", "审计已停止或完成，不再预留新调用", status=409)
+
+    @staticmethod
+    def _check_alias(conn, run_id, logical_id, request_hash):
+        if not request_hash:
+            return  # Legacy/internal budget reservations have no request fingerprint.
+        # Distinct observations may legitimately have identical prompts. Never reuse their
+        # responses across observations, but a new alias cannot bypass an in-flight/unknown call.
+        alias = conn.execute(
+            "SELECT 1 FROM ledger AS l WHERE l.run_id=? AND l.request_hash=? AND l.logical_id<>? "
+            "AND (l.status='reserved' OR (l.status='sent_unknown' AND NOT EXISTS ("
+            "SELECT 1 FROM ledger AS r WHERE r.run_id=l.run_id AND r.logical_id=l.logical_id "
+            "AND r.request_hash=l.request_hash AND r.status IN ('ok','usage_unknown') "
+            "AND r.response_json<>''))) LIMIT 1", (run_id, request_hash, logical_id)).fetchone()
+        if alias:
+            raise BizError("CALL_RESULT_UNCONFIRMED", "同一运行的相同请求仍在途或结果未知，请先核对原调用", status=409)
 
     @staticmethod
     def _persist_budget(conn, run_id, budget):
@@ -171,22 +251,14 @@ class Ledger:
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._refresh(conn, run_id, budget)
-            audit = conn.execute('SELECT state FROM severity_audits WHERE id=?',(run_id,)).fetchone()
-            if audit and audit[0] in ('cancelled','completed'):
-                raise BizError('AUDIT_STATE_INVALID','审计已停止或完成，不再预留新调用',status=409)
-            if retry_authorization_id:
-                grant = conn.execute("SELECT attempt_id,status,retry_authorization_json,retry_consumed FROM ledger WHERE run_id=? AND logical_id=? ORDER BY attempt_index DESC LIMIT 1", (run_id, logical_id)).fetchone()
-                if not grant or grant["attempt_id"] != retry_authorization_id or grant["status"] != "sent_unknown" or not grant["retry_authorization_json"] or grant["retry_consumed"]:
-                    raise BizError("RETRY_AUTHORIZATION_CONSUMED", "重试授权已使用或请求已变化，请刷新核对", status=409)
-            pending = conn.execute("SELECT 1 FROM ledger WHERE run_id=? AND logical_id=? AND status='reserved'",
-                                   (run_id, logical_id)).fetchone()
-            if pending:
-                raise BizError("CALL_ALREADY_IN_FLIGHT", "相同调用正在执行", status=409)
-            completed = conn.execute("SELECT 1 FROM ledger WHERE run_id=? AND logical_id=? "
-                                     "AND status IN ('ok','usage_unknown') AND response_json<>''",
-                                     (run_id, logical_id)).fetchone()
-            if completed:
-                raise BizError("CALL_ALREADY_COMPLETED", "相同调用已完成，请读取保存结果", status=409)
+            self._check_dispatchable(conn, run_id)
+            rows = conn.execute("SELECT * FROM ledger WHERE run_id=? AND logical_id=? "
+                                "ORDER BY attempt_index DESC", (run_id, logical_id)).fetchall()
+            self._dispatch_guard(rows, request_hash, retry_authorization_id, role=role, model=model,
+                                 phase=phase, reserving=True)
+            self._check_alias(conn, run_id, logical_id, request_hash)
+            if phase == "search":
+                check_search_deadline(conn, run_id)
             price = {}
             amount = est_tokens
             if budget.mode == "money":
@@ -210,30 +282,37 @@ class Ledger:
                     + amount > budget.total_limit):
                 raise BizError("BUDGET_EXHAUSTED", "总预算不足，运行将暂停")
             budget.reserved[phase] = phase_reserved + amount
-            latest = conn.execute("SELECT attempt_id,status,retry_authorization_json,retry_consumed FROM ledger WHERE run_id=? AND logical_id=? ORDER BY attempt_index DESC LIMIT 1", (run_id, logical_id)).fetchone()
-            if latest and latest["status"] == "sent_unknown" and latest["retry_authorization_json"] and not latest["retry_consumed"]:
-                conn.execute("UPDATE ledger SET retry_consumed=1 WHERE attempt_id=?", (latest["attempt_id"],))
+            if retry_authorization_id:
+                # A grant is bound to exactly one old attempt. Budget denial or insert
+                # failure rolls back consumption in the same transaction.
+                consumed = conn.execute(
+                    "UPDATE ledger SET retry_consumed=1 WHERE attempt_id=? AND run_id=? AND logical_id=? "
+                    "AND request_hash=? AND status='sent_unknown' AND retry_consumed=0",
+                    (retry_authorization_id, run_id, logical_id, request_hash))
+                if consumed.rowcount != 1:
+                    raise BizError("RETRY_AUTHORIZATION_CONSUMED", "该重试授权不可重复使用", status=409)
             attempt_id = new_id("atm")
             conn.execute(
                 "INSERT INTO ledger(id, run_id, logical_id, attempt_id, attempt_index, role, model,"
                 " phase, reserved_tokens, status, request_hash, created_at,reserved_amount,price_json)"
                 " VALUES(?,?,?,?,?,?,?,?,?, 'reserved', ?, ?,?,?)",
                 (attempt_id, run_id, logical_id, attempt_id,
-                 self._next_attempt_index(conn, run_id, logical_id), role, model, phase,
+                 self._next_attempt_index(conn, logical_id), role, model, phase,
                  est_tokens, request_hash, now_iso(), str(amount), json_dumps(price)))
             self._persist_budget(conn, run_id, budget)
             return attempt_id
 
     @staticmethod
-    def _next_attempt_index(conn, run_id: str, logical_id: str) -> int:
+    def _next_attempt_index(conn, logical_id: str) -> int:
+        # The historical unique index is global. Normal engine IDs already contain run_id.
         row = conn.execute(
-            "SELECT COALESCE(MAX(attempt_index),0)+1 AS n FROM ledger WHERE run_id=? AND logical_id=?",
-            (run_id, logical_id)).fetchone()
+            "SELECT COALESCE(MAX(attempt_index),0)+1 AS n FROM ledger WHERE logical_id=?",
+            (logical_id,)).fetchone()
         return row["n"]
 
     def settle(self, attempt_id: str, budget: BudgetState, actual_in: int, actual_out: int,
                currency: str = "", actual_cost: str = "", response: dict | None = None,
-               reconciliation: dict | None = None) -> None:
+               reconciliation: dict | None = None, *, transport: dict | None = None) -> None:
         if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in (actual_in, actual_out)):
             raise BizError("LEDGER_USAGE_INVALID", "实际用量必须为非负整数", status=422)
         with self.db.tx() as conn:
@@ -274,9 +353,10 @@ class Ledger:
             budget.spent[phase] = budget.spent.get(phase, 0) + actual
             conn.execute(
                 "UPDATE ledger SET status='ok', actual_in=?, actual_out=?, actual_cost=?, currency=?,"
-                " reserved_tokens=0,reserved_amount='0',response_json=? WHERE attempt_id=?",
+                " reserved_tokens=0,reserved_amount='0',response_json=?,transport_json=COALESCE(?,transport_json) WHERE attempt_id=?",
                 (actual_in, actual_out, actual_cost, currency,
-                 json_dumps(response) if response is not None else row["response_json"], attempt_id))
+                 json_dumps(response) if response is not None else row["response_json"],
+                 json_dumps(transport) if transport else None, attempt_id))
             self._persist_budget(conn, row["run_id"], budget)
             if reconciliation is not None:
                 conn.execute("UPDATE ledger SET resolution_json=? WHERE attempt_id=?",
@@ -387,6 +467,7 @@ class Ledger:
                 if json.loads(row["retry_authorization_json"]) != payload:
                     raise BizError("LEDGER_RECONCILIATION_CONFLICT", "已有不同重试授权", status=409)
             else:
+                self._check_dispatchable(conn, run_id)
                 latest = conn.execute("SELECT attempt_id FROM ledger WHERE run_id=? AND logical_id=? ORDER BY attempt_index DESC LIMIT 1", (run_id, row["logical_id"])).fetchone()
                 saved = conn.execute("SELECT 1 FROM ledger WHERE run_id=? AND logical_id=? AND status IN ('ok','usage_unknown') AND response_json<>''", (run_id, row["logical_id"])).fetchone()
                 if saved or latest[0] != attempt_id or row["status"] != "sent_unknown" or row["response_json"]:
@@ -396,15 +477,17 @@ class Ledger:
                              (new_id("aud"), "local_user", "ledger.authorize_retry", attempt_id, canonical_hash(payload), now_iso()))
         return self.reconcile(run_id)
 
-    def mark_sent_unknown(self, attempt_id: str, budget: BudgetState) -> None:
-        """供应商已接收但响应丢失：保留预留作为潜在费用，不计入确定支出（TC040）。"""
-        self._mark_unknown(attempt_id, budget, "sent_unknown")
+    def mark_sent_unknown(self, attempt_id: str, budget: BudgetState, *, transport=None) -> None:
+        """无法确认供应商是否已接收：保留预留作为潜在费用，不计入确定支出（TC040）。"""
+        self._mark_unknown(attempt_id, budget, "sent_unknown", transport=transport)
 
-    def mark_usage_unknown(self, attempt_id: str, budget: BudgetState, response: dict | None = None) -> None:
+    def mark_usage_unknown(self, attempt_id: str, budget: BudgetState, response: dict | None = None,
+                           *, transport=None) -> None:
         """输出已收到，用量无法确认：保留预留，与响应丢失分开记录。"""
-        self._mark_unknown(attempt_id, budget, "usage_unknown", response)
+        self._mark_unknown(attempt_id, budget, "usage_unknown", response, transport=transport)
 
-    def _mark_unknown(self, attempt_id: str, budget: BudgetState, status: str, response: dict | None = None) -> None:
+    def _mark_unknown(self, attempt_id: str, budget: BudgetState, status: str,
+                      response: dict | None = None, *, transport=None) -> None:
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM ledger WHERE attempt_id=?", (attempt_id,)).fetchone()
@@ -413,12 +496,13 @@ class Ledger:
             self._refresh(conn, row["run_id"], budget)
             if row["status"] != "reserved":
                 return
-            conn.execute("UPDATE ledger SET status=?,response_json=? WHERE attempt_id=?",
-                         (status, json_dumps(response) if response is not None else row["response_json"], attempt_id))
+            conn.execute("UPDATE ledger SET status=?,response_json=?,transport_json=? WHERE attempt_id=?",
+                         (status, json_dumps(response) if response is not None else row["response_json"],
+                          json_dumps(transport or {}), attempt_id))
             # 预留保留在 reserved 中，不归零（潜在费用），也不进 spent
             self._persist_budget(conn, row["run_id"], budget)
 
-    def mark_failed(self, attempt_id: str, budget: BudgetState) -> None:
+    def mark_failed(self, attempt_id: str, budget: BudgetState, *, transport=None) -> None:
         """请求未发出或供应商明确拒绝：释放预留，不计费。"""
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -428,8 +512,8 @@ class Ledger:
             self._refresh(conn, row["run_id"], budget)
             if row["status"] != "reserved":
                 return
-            conn.execute("UPDATE ledger SET status='failed', reserved_tokens=0,reserved_amount='0' WHERE attempt_id=?",
-                         (attempt_id,))
+            conn.execute("UPDATE ledger SET status='failed', reserved_tokens=0,reserved_amount='0',"
+                         "transport_json=? WHERE attempt_id=?", (json_dumps(transport or {}), attempt_id))
             budget.reserved[row["phase"]] = max(
                 0, budget.reserved.get(row["phase"], 0) -
                 (Decimal(row["reserved_amount"]) if budget.mode == "money" else int(row["reserved_tokens"])))
@@ -465,6 +549,7 @@ class Ledger:
                 "consistent": all(r["status"] in ("ok", "sent_unknown", "usage_unknown", "reserved", "failed") for r in rows),
                 "pending_attempts": sum(r["status"] == "reserved" for r in rows),
                 "usage_unknown_attempts": sum(r["status"] == "usage_unknown" for r in rows),
+                "sent_unknown_attempts": sum(r["status"] == "sent_unknown" for r in rows),
                 "money_by_currency": {currency: {key: str(value) for key, value in amounts.items()}
                                       for currency, amounts in money.items()}}
 

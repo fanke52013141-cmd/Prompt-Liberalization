@@ -164,7 +164,8 @@ class EvidenceTests(unittest.TestCase):
         self.project(1)
         app.init_db()
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM cases").fetchone()[0], 1)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 1)
+        versions = [row[0] for row in self.conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
+        self.assertEqual(versions, ["lite_001_evidence_boundaries", "lite_002_dispatch_guard"])
 
 
 if __name__ == "__main__":

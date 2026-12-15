@@ -11,7 +11,7 @@ from prompt_lib.domain import RubricService
 
 def search(client, monkeypatch):
     data, _ = prepare(client, monkeypatch)
-    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'],
+    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'], final_source='demo',
                     dev_ids=data['item_ids'][:2], max_candidates=1)
     assert run['state'] == 'completed', run
     assert any(c['decision'] == 'kept' for c in run['candidates'])

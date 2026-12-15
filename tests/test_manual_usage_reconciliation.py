@@ -31,6 +31,17 @@ def test_recovered_response_supersedes_failed_output_without_another_dispatch(cl
         assert failed["status"] == "failed"
         attempt = db.one("SELECT * FROM ledger WHERE run_id=? AND status='sent_unknown' ORDER BY attempt_index", (run["id"],))
         url = f"/workflow-api/v1/runs/{run['id']}/ledger/{attempt['attempt_id']}/reconcile-response"
+        # Preserve the historical two-attempt recovery case, but create the second
+        # unknown through the one-shot authorization route, not an automatic resend.
+        assert provider.complete.call_count == 1
+        if prior_attempts == 2:
+            grant = {"request_hash": attempt["request_hash"], "reason": "明确同意单次新尝试",
+                     "evidence": "测试供应商暂无原响应", "confirmed_possible_duplicate": True}
+            assert client.post(url.replace("reconcile-response", "authorize-retry"), json=grant).status_code == 200
+            assert provider.complete.call_count == 1
+            failed = generate_once(*args, logical_id="recovered-response")
+            assert failed["status"] == "failed" and provider.complete.call_count == 2
+            assert db.one("SELECT retry_consumed FROM ledger WHERE attempt_id=?", (attempt["attempt_id"],))[0] == 1
         body = {"request_hash": attempt["request_hash"], "reason": "恢复供应商原响应", "evidence": "供应商请求记录R123已核对",
                 "text": "original provider output", "finish": finish, "usage_known": usage_known,
                 "actual_in": 10 if usage_known else None, "actual_out": 5 if usage_known else None}

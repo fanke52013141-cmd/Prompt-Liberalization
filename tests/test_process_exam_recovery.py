@@ -93,6 +93,7 @@ def test_killed_service_recovers_partial_exam_and_reuses_confirmed_model_result(
             'base_url': f'http://127.0.0.1:{vendor.server_port}/v1', 'model': 'local-generation', 'api_key': 'offline-only'})
         service = launch()
         draft = seed['snapshot']
+        draft['acceptance'] = {'evaluation_source': 'human'}
         draft['models'] = {role: {'connection_id': 'conn_process_test', 'model': f'local-{role}'}
                            for role in ('generation', 'evaluation', 'optimizer')}
         run = request('POST', f"/projects/{data['pid']}/runs", draft)
@@ -103,7 +104,7 @@ def test_killed_service_recovers_partial_exam_and_reuses_confirmed_model_result(
             time.sleep(0.05)
         assert transport['calls'] == 4
         request('POST', f'/runs/{rid}/lock', {'candidate_id': 'baseline'})
-        transport['gate_at'] = transport['calls'] + 5
+        transport['gate_at'] = transport['calls'] + 3
 
         def begin_exam():
             try:
@@ -134,11 +135,18 @@ def test_killed_service_recovers_partial_exam_and_reuses_confirmed_model_result(
         request('POST', f"/runs/{rid}/ledger/{pending['attempt_id']}/reconcile-response", {
             'request_hash': pending['request_hash'], 'reason': '恢复进程中断时的响应', 'evidence': '本地供应商保留的实际请求记录',
             'text': result.text, 'finish': result.finish, 'actual_in': result.usage['in'], 'actual_out': result.usage['out']})
+        assert request('POST', f'/runs/{rid}/accept')['state'] == 'waiting_human'
+        review = request('GET', f'/runs/{rid}/acceptance-review')
+        from .test_human_acceptance import rating
+        for pair in review['pairs']:
+            for side in ('A', 'B'):
+                request('POST', f"/runs/{rid}/acceptance-review/{pair['public_id']}/{side}",
+                        rating(review, pair, side))
         report = request('POST', f'/runs/{rid}/accept')
         assert report['acceptance_id'] == job['id']
         assert request('POST', f'/runs/{rid}/accept')['id'] == report['id']
-        assert transport['calls'] == 12  # Four baseline + eight exam physical requests, including the interrupted one.
-        assert db.one("SELECT COUNT(*) FROM ledger WHERE run_id=? AND phase='acceptance'", (rid,))[0] == 8
+        assert transport['calls'] == 8  # Four baseline + four exam physical requests, including the interrupted one.
+        assert db.one("SELECT COUNT(*) FROM ledger WHERE run_id=? AND phase='acceptance'", (rid,))[0] == 4
         outputs = {row['id'] for row in db.query('SELECT id FROM outputs WHERE run_id=? AND item_id IN (SELECT item_id FROM sealed_artifacts)', (rid,))}
         assert len(outputs) == 4 and prior_outputs <= outputs
         assert db.one('SELECT COUNT(*) FROM acceptance_reports WHERE run_id=?', (rid,))[0] == 1

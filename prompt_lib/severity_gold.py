@@ -24,7 +24,8 @@ class SeverityGold:
         if output['status'] != 'ok':
             raise BizError('GOLD_OUTPUT_INCOMPLETE', '严重检测校准金标须绑定完整输出', status=422)
         item = self.db.one('SELECT * FROM dataset_items WHERE id=? AND project_id=?', (output['item_id'], pid))
-        if not item or not item['source_group_id']:
+        from .dataset_policy import source_assured
+        if not item or not source_assured(item):
             raise BizError('GOLD_SOURCE_MISSING', '金标必须绑定明确来源的实际任务', status=422)
         task = {'input': json.loads(item['runtime_input_json']), 'reference': json.loads(item['evaluation_only_json']),
                 'source_group': item['source_group_id'], 'split': item['split']}
@@ -177,7 +178,11 @@ class SeverityGold:
                                 'source_group':gold['source_group'], 'labels':gold['labels'], 'context':context})
             return records
         build, audit = collect(build_ids), collect(audit_ids)
-        groups_b, groups_a = [r['source_group'] for r in build], [r['source_group'] for r in audit]
+        from .dataset_policy import calibration_groups
+        with self.db._lock:
+            keys = calibration_groups(self.db._conn, judge['project_id'], [r['output_id'] for r in build + audit])
+        groups_b = [keys[r['output_id']] for r in build]
+        groups_a = [keys[r['output_id']] for r in audit]
         if len(set(groups_b)) != len(groups_b) or len(set(groups_a)) != len(groups_a):
             raise BizError('AUDIT_DUPLICATE_SOURCE', '每个来源组只能贡献一条构建或审计金标', status=422)
         if set(groups_b) & set(groups_a):
@@ -188,7 +193,7 @@ class SeverityGold:
         rules = list(audit[0]['context']['rules'])
         preflight = audit_severity([{'source_group':r['source_group'], 'human_gold':r['labels'],
                                    'prediction':{key:None for key in rules}} for r in audit],
-                                  rules, policy, build_sources=groups_b)
+                                  rules, policy, build_sources=[r["source_group"] for r in build])
         if not preflight['per_rule']:
             raise BizError('SEVERITY_POLICY_INVALID', '严重检测审计门槛缺失或无效：' + ','.join(preflight['reasons']), status=422)
         return {'judge_id':jid, 'project_id':judge['project_id'], 'rubric_id':judge['rubric_id'],

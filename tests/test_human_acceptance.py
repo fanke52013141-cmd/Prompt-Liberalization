@@ -7,11 +7,13 @@ from .conftest import setup_project_with_data, start_run, wait_run
 from prompt_lib.db import get_db
 
 
-def setup_exam(client, n=12, max_candidates=0):
-    data = setup_project_with_data(client, n=n)
+def setup_exam(client, n=12, max_candidates=0, *, models=None, demo=False, declare_origin=True):
+    data = setup_project_with_data(client, n=n, demo=demo, declare_origin=declare_origin)
     template = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'],
                          dev_ids=data['item_ids'][:2], max_candidates=0)
     draft = template['snapshot']
+    if models:
+        draft['models'] = models
     draft['acceptance'] = {'evaluation_source': 'human'}
     draft['optimization']['max_candidates'] = max_candidates
     response = client.post(f"/workflow-api/v1/projects/{data['pid']}/runs", json=draft)
@@ -172,9 +174,9 @@ def test_human_severe_evidence_with_unicode_is_kept_and_blocks_safety(client):
     assert report['decision'] == 'regression'
 
 
-def test_positive_human_report_can_publish_only_with_original_review_evidence(client):
+def test_positive_human_report_can_publish_only_with_original_review_evidence(client, loopback_models):
     from prompt_lib.human_acceptance import HumanAcceptance
-    data, run, view = setup_exam(client, n=20, max_candidates=1)
+    data, run, view = setup_exam(client, n=20, max_candidates=1, models=loopback_models)
     db = get_db()
     store = json.loads(db.one('SELECT review_json FROM acceptance_jobs WHERE run_id=?', (run['id'],))[0])
     for pair in view['pairs']:

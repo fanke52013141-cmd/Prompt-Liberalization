@@ -38,10 +38,12 @@ _DEMO_CASES = [
 
 _BASELINE_BODY = "你是一名教研老师。请点评学员答案。"
 _DEMO_FEEDBACK = [
-    {"case_id": "c003", "problem": "学员是去括号时符号出错（计算错误），AI 却说“概念不清”——错误归因。",
-     "quote": "AI 点评说“没掌握分配律的概念”，其实步骤列对了，只是计算符号错了。",
-     "expected": "先区分“列式思路错误”与“计算错误”，再给结论。",
-     "severity": "severe", "status": "confirmed_error", "tags": ["错误归因"]},
+    # A synthetic walkthrough must not auto-clear a simulated human veto.
+    # Use actionable, ordinary feedback here; severe disputes require review.
+    {"case_id": "c003", "problem": "点评未区分思路和计算步骤，建议更具体。",
+     "quote": "只说答案有误，没有说明列式还是符号出了问题。",
+     "expected": "先区分列式思路与计算步骤，再给结论。",
+     "severity": "normal", "status": "confirmed_error", "tags": ["定位模糊"]},
     {"case_id": "c006", "problem": "AI 没有指出具体错在哪一步，只说“再仔细一点”。",
      "quote": "点评原文只有一句“注意运算顺序，再仔细检查”。",
      "expected": "定位到“先算除法再算减法”这一步。",
@@ -85,18 +87,12 @@ def seed_demo(db: DB | None = None) -> dict:
     lines = []
     for c in _DEMO_CASES:
         lines.append(json.dumps({
-            "case_id": c["case_id"], "origin": "real",
+            "case_id": c["case_id"], "origin": "synthetic", "source_group_id": "demo:" + c["case_id"],
             "runtime_input": {"question": c["question"], "student_answer": c["student_answer"],
                               "grade_level": "初中"},
             "evaluation_only": {"expert_answer": c["expert_answer"]},
         }, ensure_ascii=False))
     batch = dsvc.preview_import(pid, "示例案例", "jsonl", "\n".join(lines))
-    valid = [{"case_id": c["case_id"], "source_group_id": c["case_id"], "origin": "real",
-              "scene_tags": "",
-              "runtime_input": {"question": c["question"], "student_answer": c["student_answer"],
-                                "grade_level": "初中"},
-              "evaluation_only": {"expert_answer": c["expert_answer"]}} for c in _DEMO_CASES]
-    dsvc.store_source(batch["id"], batch["preview_hash"], valid)
     dsvc.commit_import(pid, batch["id"], [])
     id_by_case = {r["case_id"]: r["id"] for r in
                   db.query("SELECT id, case_id FROM dataset_items WHERE project_id=?", (pid,))}
@@ -125,6 +121,7 @@ def seed_demo(db: DB | None = None) -> dict:
     mans = db.query("SELECT id FROM split_manifests WHERE project_id=?", (pid,))
     snapshot = {
         "mode": "explore", "prompt": {"baseline_id": pv["id"]}, "rubric_id": rub["id"],
+        "acceptance": {"evaluation_source": "demo"},
         "judge_id": None, "manifest_id": mans[0]["id"] if mans else "",
         "data": {"dev_item_ids": dev_ids, "select_item_ids": []},
         "models": {"generation": {"connection_id": "conn_mock"},
@@ -153,14 +150,12 @@ def seed_demo(db: DB | None = None) -> dict:
     rep = AcceptanceService(db).accept(run["id"], demo_batch)
     cand_pv = run["baseline_prompt_id"] if target == "baseline" else \
         [c for c in run["candidates"] if c["candidate_id"] == target][0]["prompt_version_id"]
-    if rep["decision"] == "verified_improvement":
-        rel = ReleaseService(db).adopt(pid, cand_pv, rep["id"], "active")
-    else:
-        rel = ReleaseService(db).adopt(pid, run["baseline_prompt_id"], "", "trial")
+    # This is an offline walkthrough, never a business acceptance.
+    rel = ReleaseService(db).adopt(pid, cand_pv, rep["id"], "trial")
     ReleaseService(db).submit_feedback(
         rel["id"], "direct", "5分钟", "示例反馈：看完流程后用真实材料替换。")
     db.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at)"
                " VALUES(?,?,?,?,?,?)",
                (new_id("aud"), "system", "demo.seed", pid, "", now_iso()))
     return {"project_id": pid, "created": True, "decision": rep["decision"],
-            "note": "示例项目已生成：材料、专家意见、优化轮次、验证报告与采用记录齐全。"}
+            "note": "示例项目已生成：材料、专家意见、优化轮次、模拟报告与试用记录齐全，不构成业务改善证明。"}

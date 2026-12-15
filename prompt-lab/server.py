@@ -7,6 +7,7 @@
 自检：python server.py --check
 """
 import json
+import http.client
 import hashlib
 import math
 import os
@@ -24,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(BASE_DIR))
+from prompt_core.transport import dispatch_outcome
+from prompt_core.instance_lock import acquire_instance_lock
 from prompt_core.statistics import binary_rating, summarize_pairs
 from prompt_core.migrations import add_column, apply_migrations, sql
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -62,7 +65,9 @@ def init_db():
     conn = db()
     existing = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompts'").fetchone()
     migrated = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone()
-    current = migrated and conn.execute("SELECT 1 FROM schema_migrations WHERE version='lite_001_evidence_boundaries'").fetchone()
+    current = migrated and conn.execute(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version IN "
+        "('lite_001_evidence_boundaries','lite_002_dispatch_guard')").fetchone()[0] == 2
     if existing and not current:
         from prompt_core.backup import backup_database, verify_backup
         verify_backup(backup_database(DB_PATH, os.path.join(DATA_DIR, "backups", "evidence-upgrade-" + str(time.time_ns()))))
@@ -132,6 +137,11 @@ def init_db():
         add_column("cases", "source_group_id", "TEXT NOT NULL DEFAULT ''"),
         sql("CREATE TABLE adoption_events (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt_id INTEGER NOT NULL, "
             "version_id INTEGER NOT NULL, run_id INTEGER, mode TEXT NOT NULL, content_hash TEXT NOT NULL, created_at TEXT NOT NULL)"),
+    )), ("lite_002_dispatch_guard", (
+        add_column("ledger", "request_hash", "TEXT NOT NULL DEFAULT ''"),
+        add_column("ledger", "retry_of", "INTEGER"),
+        add_column("ledger", "reserved_estimate", "REAL"),
+        sql("CREATE INDEX IF NOT EXISTS lite_dispatch_identity ON ledger(request_hash,id)"),
     ))])
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings(k, v) VALUES(?,?)", (k, v))
@@ -180,73 +190,169 @@ def _post_chat(settings, payload, timeout):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url, data=data, method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + settings["api_key"].strip(),
-        },
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + settings["api_key"].strip()},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
-    return json.loads(body)
+        return json.loads(resp.read().decode("utf-8"))
 
 
-def friendly_llm_error(e):
-    if isinstance(e, urllib.error.HTTPError):
-        code = e.code
+_UNKNOWN = "无法确认这次调用是否已受理，可能已计费。未自动重发。请先到供应商处核对，再决定是否重新提交。"
+_ACTIVE_CALLS = set()
+_CALL_LOCK = threading.Lock()
+
+
+def _pause_run(conn, run_id, state, message):
+    # A late peer result must not override a stop requested while the call was in flight.
+    conn.execute("UPDATE runs SET state=CASE WHEN state IN ('stopping','stopped') THEN 'stopped' "
+                 "ELSE ? END,error=?,updated_at=? WHERE id=?", (state, message, now(), run_id))
+
+
+def recover_interrupted():
+    """Invoke once under the OS workspace lock, never from --check or a live worker."""
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for row in conn.execute("SELECT id FROM runs WHERE state IN "
+                                "('generating_base','generating_candidate','stopping')").fetchall():
+            rid = row["id"]
+            interrupted = conn.execute("UPDATE outputs SET status='sent_unknown',error=? "
+                                       "WHERE run_id=? AND status='dispatching'", (_UNKNOWN, rid)).rowcount
+            if interrupted:
+                _pause_run(conn, rid, "paused_unknown", _UNKNOWN)
+            else:
+                _pause_run(conn, rid, "stopped", "上次运行被中断，已保留记录。请核对调用记录后再继续。")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _claim(settings, payload, purpose, run_id, scope, consent):
+    """Reserve once before POST. Keep the risk if the process dies before recording a result."""
+    key = json.dumps([run_id, scope, purpose, settings["api_base"].strip().rstrip("/"), payload],
+                     sort_keys=True, ensure_ascii=False)
+    fingerprint = hashlib.sha256(key.encode()).hexdigest()
+    retry_of = consent.get("retry_of")
+    conn = db()
+    try:
+        with _CALL_LOCK:
+            conn.execute("BEGIN IMMEDIATE")
+            if fingerprint in _ACTIVE_CALLS:
+                raise ApiError("相同请求正在执行，请勿重复提交。", 409)
+            previous = conn.execute("SELECT id,status FROM ledger WHERE request_hash=? ORDER BY id DESC LIMIT 1",
+                                    (fingerprint,)).fetchone()
+            unresolved = conn.execute(
+                "SELECT status FROM ledger WHERE request_hash=? AND status<>'error' ORDER BY id DESC LIMIT 1",
+                (fingerprint,)).fetchone()
+            if unresolved and unresolved["status"] == "sent_unknown":
+                if (type(retry_of) is not int or retry_of != previous["id"]
+                        or consent.get("confirmed_possible_duplicate") is not True):
+                    raise ApiError("上次请求 #%s 的结果和费用仍未确认。确认接受重复计费风险，再发送一次？"
+                                   % previous["id"], 409, retry_of=previous["id"])
+            elif retry_of is not None:
+                raise ApiError("重试授权已失效，未派发请求。", 409)
+            estimate = est_cost_of(settings, len(json.dumps(payload).encode()) + 512, payload["max_tokens"])
+            if run_id is not None:
+                run = get_run(conn, run_id)
+                if not run or run["state"] in ("stopping", "stopped", "paused_unknown"):
+                    raise ApiError("运行已停止或等待人工处理，未派发请求。", 409)
+                hit, message = cap_reached(conn, run, settings, estimate)
+                if hit:
+                    raise ApiError(message, 409)
+            attempt = conn.execute(
+                "INSERT INTO ledger(ts,run_id,purpose,model,status,detail,request_hash,retry_of,reserved_estimate) "
+                "VALUES(?,?,?,?,'sent_unknown',?,?,?,?)",
+                (now(), run_id, purpose, settings["model"], "调用中或结果尚未确认", fingerprint, retry_of, estimate))
+            if run_id is not None and scope is not None:
+                # A batch sample and its budget reservation must survive or roll back together.
+                version_id, case_id = scope
+                if run["state"] not in ("generating_base", "generating_candidate"):
+                    raise ApiError("运行状态已变化，未派发请求。", 409)
+                changed = conn.execute(
+                    "INSERT OR IGNORE INTO outputs(run_id,case_id,version_id,model,status,created_at) "
+                    "VALUES(?,?,?,?,'dispatching',?)", (run_id, case_id, version_id, settings["model"], now()))
+                if not changed.rowcount:
+                    raise ApiError("该样本已有调用记录，请先刷新。", 409)
+            conn.commit()
+            _ACTIVE_CALLS.add(fingerprint)
+            return attempt.lastrowid, fingerprint
+    finally:
+        conn.close()
+
+
+def _send_once(settings, payload, timeout):
+    try:
+        resp = _post_chat(settings, payload, timeout)
+        content = resp["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            raise ValueError("missing output")
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, IndexError, RecursionError) as exc:
+        outcome = dispatch_outcome(error=exc)
+        message = _UNKNOWN
+        if outcome == "not_sent":
+            message = "未能建立连接，没有发送请求。请检查接口地址和网络。"
+        elif outcome == "rejected":
+            message = {401: "密钥不对或没有权限", 403: "密钥不对或没有权限",
+                       404: "接口地址没找到", 429: "接口限流了"}.get(exc.code, "接口明确拒绝了请求")
+            message += "（%d），未自动重试。" % exc.code
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        return {"ok": False, "outcome": outcome, "error": message,
+                "tokens_in": 0, "tokens_out": 0}
+    usage = resp.get("usage")
+    known = isinstance(usage, dict) and all(
+        type(usage.get(k)) is int and 0 <= usage[k] < 2**62 for k in ("prompt_tokens", "completion_tokens"))
+    return {"ok": True, "content": content, "outcome": "ok" if known else "usage_unknown",
+            "tokens_in": usage["prompt_tokens"] if known else 0,
+            "tokens_out": usage["completion_tokens"] if known else 0}
+
+
+def _settle_sample(conn, run_id, scope, result):
+    version_id, case_id = scope
+    args = (run_id, version_id, case_id)
+    target = " WHERE run_id=? AND version_id=? AND case_id=? AND status='dispatching'"
+    if result["outcome"] in ("not_sent", "rejected"):
+        # Remove only the transient placeholder, never the ledger attempt or completed output.
+        conn.execute("DELETE FROM outputs" + target, args)
+        _pause_run(conn, run_id, "failed", result["error"])
+        return
+    unknown = result["outcome"] == "sent_unknown"
+    empty = result["ok"] and not result["content"].strip()
+    status = "sent_unknown" if unknown else "error" if empty else "ok"
+    error = "模型返回了空内容。" if empty else result.get("error")
+    conn.execute("UPDATE outputs SET content=?,status=?,error=?,tokens_in=?,tokens_out=?" + target,
+                 (result.get("content"), status, error, result["tokens_in"], result["tokens_out"]) + args)
+    if unknown:
+        _pause_run(conn, run_id, "paused_unknown", _UNKNOWN)
+
+
+def call_llm(settings, messages, max_tokens=2048, temperature=0.5, timeout=180,
+             *, purpose="模型调用", run_id=None, scope=None, consent=None):
+    payload = {"model": settings["model"], "messages": messages,
+               "max_tokens": max_tokens, "temperature": temperature}
+    attempt_id, key = _claim(settings, payload, purpose, run_id, scope, consent or {})
+    try:
+        result = _send_once(settings, payload, timeout)
+        result["attempt_id"] = attempt_id
+        outcome = result["outcome"]
+        status = "error" if outcome in ("not_sent", "rejected") else outcome
+        cost = est_cost_of(settings, result["tokens_in"], result["tokens_out"]) if status == "ok" else None
+        conn = db()
         try:
-            detail = e.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            detail = ""
-        if code in (401, 403):
-            return "密钥不对或没有权限（错误码 %d）。请到设置里重新复制密钥。%s" % (code, detail)
-        if code == 404:
-            return "接口地址没找到（404）。检查地址结尾，一般需要以 /v1 结尾。%s" % detail
-        if code == 429:
-            return "接口限流了（429），请等一会儿再试。%s" % detail
-        if code >= 500:
-            return "模型服务暂时出错（%d），稍后再试。%s" % (code, detail)
-        return "接口返回错误（%d）。%s" % (code, detail)
-    if isinstance(e, urllib.error.URLError):
-        return "连不上接口地址。请检查网络，以及地址是否写对（一般以 /v1 结尾）。"
-    if isinstance(e, TimeoutError):
-        return "连接超时了，请稍后再试。"
-    return "调用失败：%s" % e
+            conn.execute("UPDATE ledger SET status=?,prompt_tokens=?,completion_tokens=?,est_cost=?,detail=? "
+                         ",reserved_estimate=CASE WHEN ? THEN NULL ELSE reserved_estimate END WHERE id=?",
+                         (status, result["tokens_in"], result["tokens_out"], cost,
+                          result.get("error", ""), status in ("ok", "error"), attempt_id))
+            if run_id is not None and scope is not None:
+                _settle_sample(conn, run_id, scope, result)
+            conn.commit()
+        finally:
+            conn.close()
+        return result
+    finally:
+        with _CALL_LOCK:
+            _ACTIVE_CALLS.discard(key)
 
-
-def call_llm(settings, messages, max_tokens=2048, temperature=0.5, timeout=180):
-    payload = {
-        "model": settings["model"],
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-    }
-    last_err = None
-    for attempt in range(2):  # 429/超时重试一次
-        try:
-            resp = _post_chat(settings, payload, timeout)
-            content = ""
-            try:
-                content = resp["choices"][0]["message"]["content"] or ""
-            except (KeyError, IndexError, TypeError):
-                pass
-            usage = resp.get("usage") or {}
-            return {
-                "ok": True,
-                "content": content,
-                "tokens_in": int(usage.get("prompt_tokens") or 0),
-                "tokens_out": int(usage.get("completion_tokens") or 0),
-            }
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError,
-                json.JSONDecodeError, KeyError) as e:
-            last_err = e
-            retryable = isinstance(e, urllib.error.HTTPError) and (
-                e.code == 429 or e.code >= 500)
-            if attempt == 0 and retryable:
-                time.sleep(3)
-                continue
-            break
-    return {"ok": False, "error": friendly_llm_error(last_err),
-            "tokens_in": 0, "tokens_out": 0}
 
 # ---------------------------------------------------------------- 提示词渲染
 
@@ -258,41 +364,23 @@ def render_prompt(content, input_text):
 
 # ---------------------------------------------------------------- 账本与上限
 
-def ledger_add(conn, run_id, purpose, model, tokens_in, tokens_out, est_cost,
-               status="ok", detail=""):
-    conn.execute(
-        "INSERT INTO ledger(ts, run_id, purpose, model, prompt_tokens,"
-        " completion_tokens, est_cost, status, detail) VALUES(?,?,?,?,?,?,?,?,?)",
-        (now(), run_id, purpose, model, tokens_in, tokens_out, est_cost, status, detail))
-
-
-def run_refresh_spent(conn, run_id):
-    row = conn.execute(
-        "SELECT COALESCE(SUM(tokens_in),0) ti, COALESCE(SUM(tokens_out),0) to_,"
-        " COUNT(*) n FROM outputs WHERE run_id=? AND status='ok'",
-        (run_id,)).fetchone()
-    return row["n"], row["ti"], row["to_"]
-
-
-def cap_reached(conn, run, settings):
+def cap_reached(conn, run, settings, estimate=None):
     """检查一轮优化的上限。返回 (是否到顶, 大白话原因)"""
     cap_type = run["cap_type"]
     cap_value = float(run["cap_value"] or 0)
     if cap_type == "requests":
-        n, _, _ = run_refresh_spent(conn, run["id"])
+        n = conn.execute("SELECT COUNT(*) FROM ledger WHERE run_id=?", (run["id"],)).fetchone()[0]
         if cap_value > 0 and n >= cap_value:
             return True, "这轮优化的调用次数到了上限（%d 次）。" % int(cap_value)
         return False, ""
     # 金额上限：按已花估算 + 下一次的保守估计
     pi, po = unit_price(settings)
     if pi is None and po is None:
-        return False, ""  # 没单价时金额模式无法估算，不拦截（前端已引导用次数模式）
-    rows = conn.execute(
-        "SELECT tokens_in, tokens_out FROM outputs WHERE run_id=? AND status='ok'",
-        (run["id"],)).fetchall()
-    spent = sum(est_cost_of(settings, r["tokens_in"], r["tokens_out"]) or 0 for r in rows)
-    next_est = 2048 / 1e6 * (po or 0) + 4000 / 1e6 * (pi or 0)
-    if cap_value > 0 and spent + next_est > cap_value:
+        return True, "本轮启用了金额上限，请先恢复模型单价。"
+    held = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN status='ok' THEN est_cost ELSE reserved_estimate END),0) "
+        "FROM ledger WHERE run_id=? AND status<>'error'", (run["id"],)).fetchone()[0]
+    if cap_value > 0 and held + (estimate or 0) > cap_value:
         return True, "这轮优化的花费估算到了上限（约 %.2f 元）。" % cap_value
     return False, ""
 
@@ -327,8 +415,7 @@ def _gen_worker_inner(run_id, version_id):
             return
         settings = get_settings(conn)
         if not api_ready(settings):
-            conn.execute("UPDATE runs SET state='failed', error=?, updated_at=? WHERE id=?",
-                         ("还没配置 AI 接口。请先到「设置」里填好接口地址、密钥和模型名。", now(), run_id))
+            _pause_run(conn, run_id, "failed", "还没配置 AI 接口。请先到「设置」里填好接口地址、密钥和模型名。")
             conn.commit()
             return
         kind = run["kind"]
@@ -339,11 +426,9 @@ def _gen_worker_inner(run_id, version_id):
         cases = [c for c in cases if c["id"] in selected_ids] if selected_ids else cases
         version = conn.execute("SELECT * FROM versions WHERE id=?", (version_id,)).fetchone()
         if version is None:
-            conn.execute("UPDATE runs SET state='failed', error='找不到提示词版本。', updated_at=? WHERE id=?",
-                         (now(), run_id))
+            _pause_run(conn, run_id, "failed", "找不到提示词版本。")
             conn.commit()
             return
-        failed_hard = False
         for case in cases:
             conn2 = db()
             run = get_run(conn2, run_id)
@@ -353,52 +438,45 @@ def _gen_worker_inner(run_id, version_id):
                 conn2.commit()
                 conn2.close()
                 return
-            hit, reason = cap_reached(conn2, run, settings)
-            if hit:
-                conn2.execute("UPDATE runs SET state='paused_cap', error=?, updated_at=? WHERE id=?",
-                              (reason + " 已完成的部分都保留着。提高上限后点「继续」就行。", now(), run_id))
-                conn2.commit()
-                conn2.close()
-                return
             existing = conn2.execute(
                 "SELECT id FROM outputs WHERE run_id=? AND case_id=? AND version_id=?",
                 (run_id, case["id"], version_id)).fetchone()
             if existing:
                 conn2.close()
                 continue
+            hit, reason = cap_reached(conn2, run, settings)
+            if hit:
+                _pause_run(conn2, run_id, "paused_cap", reason + " 已完成的部分都保留着。请核对后再决定是否提高本轮上限。")
+                conn2.commit()
+                conn2.close()
+                return
             rendered = render_prompt(version["content"], case["input_text"])
-            result = call_llm(settings, [{"role": "user", "content": rendered}],
-                              max_tokens=2048, temperature=0.5)
-            est = est_cost_of(settings, result["tokens_in"], result["tokens_out"]) \
-                if result["ok"] else None
-            if result["ok"] and not result["content"].strip():
-                result = {"ok": False, "error": "模型返回了空内容。", "tokens_in": result["tokens_in"],
-                          "tokens_out": result["tokens_out"]}
-            conn2.execute(
-                "INSERT OR REPLACE INTO outputs(run_id, case_id, version_id, content, status,"
-                " error, tokens_in, tokens_out, model, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (run_id, case["id"], version_id, result.get("content"),
-                 "ok" if result["ok"] else "error", result.get("error"),
-                 result["tokens_in"], result["tokens_out"], settings["model"], now()))
-            ledger_add(conn2, run_id, "优化·生成（%s）" % side_label, settings["model"],
-                       result["tokens_in"], result["tokens_out"], est,
-                       "ok" if result["ok"] else "error", (result.get("error") or "")[:200])
-            if not result["ok"] and re.search(r"密钥|连不上|401|403", result.get("error") or ""):
-                failed_hard = True
-            conn2.commit()
-            conn2.close()
+            try:
+                result = call_llm(settings, [{"role": "user", "content": rendered}],
+                                  purpose="优化·生成（%s）" % side_label, run_id=run_id,
+                                  scope=[version_id, case["id"]])
+            except ApiError as exc:
+                if exc.retry_of:
+                    # Upgrade safety: a prior unresolved attempt without a sample placeholder.
+                    conn2.execute("INSERT OR IGNORE INTO outputs(run_id,case_id,version_id,model,status,error,created_at) "
+                                  "VALUES(?,?,?,?,'sent_unknown',?,?)",
+                                  (run_id, case["id"], version_id, settings["model"], _UNKNOWN, now()))
+                    _pause_run(conn2, run_id, "paused_unknown", _UNKNOWN)
+                else:
+                    _pause_run(conn2, run_id, "paused_cap" if "上限" in exc.msg else "failed", exc.msg)
+                conn2.commit()
+                return
+            finally:
+                conn2.close()
+            if not result["ok"]:
+                return
         # 本侧完成：推进状态
         conn3 = db()
+        conn3.execute("BEGIN IMMEDIATE")
         run = get_run(conn3, run_id)
         if run["state"] in ("stopping", "stopped"):
             conn3.execute("UPDATE runs SET state='stopped', updated_at=? WHERE id=?",
                           (now(), run_id))
-            conn3.commit()
-            conn3.close()
-            return
-        if failed_hard:
-            conn3.execute("UPDATE runs SET state='failed', error='接口连不上或密钥不对，已停止。请到设置里检查后再继续。',"
-                          " updated_at=? WHERE id=?", (now(), run_id))
             conn3.commit()
             conn3.close()
             return
@@ -541,7 +619,7 @@ def compute_verdict(conn, run):
             for name, vid in (("baseline", run["base_version_id"]), ("candidate", run["candidate_version_id"])):
                 output = conn.execute("SELECT status FROM outputs WHERE run_id=? AND case_id=? AND version_id=?",
                                       (run_id, case_id, vid)).fetchone()
-                sides[name] = False if output and output["status"] != "ok" else None
+                sides[name] = False if output and output["status"] not in ("ok", "sent_unknown") else None
             outcomes.append(sides)
     measurement = summarize_pairs(outcomes)
     n = len(judged)
@@ -659,9 +737,10 @@ def route(method, pattern):
 
 
 class ApiError(Exception):
-    def __init__(self, msg, code=400):
+    def __init__(self, msg, code=400, *, retry_of=None):
         self.msg = msg
         self.code = code
+        self.retry_of = retry_of
 
 
 def jbody(handler):
@@ -696,21 +775,31 @@ def api_get_settings(handler, m):
     return {"ok": True, "settings": s}
 
 
+def check_saved_key(settings, body):
+    # A masked key means "keep", not a blank credential. Do not carry it to a different endpoint.
+    previous = settings["api_base"].strip().rstrip("/")
+    target = str(body.get("api_base", previous)).strip().rstrip("/")
+    if settings["api_key"] and previous != target and body.get("api_key", True) is True:
+        raise ApiError("更换接口地址时请重新填写该接口的密钥，原密钥不会自动转用。")
+
+
 @route("POST", r"/api/settings")
 def api_set_settings(handler, m):
     b = jbody(handler)
     allowed = set(DEFAULT_SETTINGS) - {"api_key"}
     conn = db()
-    for k in allowed:
-        if k in b:
-            conn.execute("INSERT INTO settings(k,v) VALUES(?,?)"
-                         " ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(b[k])))
-    if "api_key" in b:
-        conn.execute("INSERT INTO settings(k,v) VALUES('api_key',?)"
-                     " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                     ("",) if b["api_key"] is True else (str(b["api_key"]),))
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        check_saved_key(get_settings(conn), b)
+        if "api_key" in b and b["api_key"] is not True:
+            allowed.add("api_key")
+        for k in allowed:
+            if k in b:
+                conn.execute("INSERT INTO settings(k,v) VALUES(?,?)"
+                             " ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(b[k])))
+        conn.commit()
+    finally:
+        conn.close()
     return api_get_settings(handler, m)
 
 
@@ -720,6 +809,7 @@ def api_test_settings(handler, m):
     conn = db()
     s = get_settings(conn)
     conn.close()
+    check_saved_key(s, b)
     if "api_base" in b:
         s["api_base"] = str(b["api_base"])
     if "api_key" in b and b["api_key"] is not True:
@@ -730,13 +820,7 @@ def api_test_settings(handler, m):
         return {"ok": False, "message": "请先填全：接口地址、API 密钥、模型名。"}
     t0 = time.time()
     result = call_llm(s, [{"role": "user", "content": "请只回复两个字：正常"}],
-                      max_tokens=16, temperature=0, timeout=30)
-    conn = db()
-    ledger_add(conn, None, "测试连接", s["model"], result["tokens_in"],
-               result["tokens_out"], est_cost_of(s, result["tokens_in"], result["tokens_out"]),
-               "ok" if result["ok"] else "error", (result.get("error") or "")[:200])
-    conn.commit()
-    conn.close()
+                      max_tokens=16, temperature=0, timeout=30, purpose="测试连接", consent=b)
     if result["ok"]:
         return {"ok": True, "message": "连接正常，模型能出字。可以开始用了。（耗时 %.1f 秒）"
                 % (time.time() - t0)}
@@ -782,7 +866,7 @@ def api_list_prompts(handler, m):
         pending = conn.execute(
             "SELECT kind, state FROM runs WHERE prompt_id=? AND state IN"
             " ('ready','generating_base','rating_base','candidate_ready',"
-            " 'generating_candidate','comparing','paused_cap','stopping','failed')"
+            " 'generating_candidate','comparing','paused_cap','paused_unknown','stopping','failed')"
             " ORDER BY id DESC", (r["id"],)).fetchall()
         exams_done = conn.execute(
             "SELECT COUNT(*) c FROM runs WHERE prompt_id=? AND kind='validate' AND state='done'",
@@ -972,7 +1056,7 @@ def api_set_trial(handler, m):
     conn.execute("UPDATE versions SET label='试用' WHERE id=?", (v["id"],))
     conn.commit()
     conn.close()
-    return {"ok": True, "message": "已把 v%s 设为试用版（未考试）。" % v["version_no"]}
+    return {"ok": True, "message": "已把 v%s 设为试用版（未独立验证）。" % v["version_no"]}
 
 
 @route("POST", r"/api/prompts/(\d+)/use_pref")
@@ -1007,13 +1091,15 @@ def api_create_run(handler, m):
             conn.close()
             raise ApiError("还没配置 AI 接口。请先到「设置」里填好接口地址、密钥和模型名。")
         base_vid = b.get("base_version_id")
-        version_row(conn, base_vid, pid)
+        base_vid = version_row(conn, base_vid, pid)["id"]
         cand_vid = b.get("candidate_version_id")
         if kind == "validate":
             if not cand_vid:
                 conn.close()
                 raise ApiError("考试需要指定要检验的试用版。")
-            version_row(conn, cand_vid, pid)
+            cand_vid = version_row(conn, cand_vid, pid)["id"]
+            if cand_vid == base_vid:
+                raise ApiError("使用版和试用版是同一版本，请先设置不同的试用版。未占用新例子。", 409)
         case_ids = b.get("case_ids") or []
         if (not isinstance(case_ids, list) or any(type(cid) is not int for cid in case_ids)
                 or len(set(case_ids)) != len(case_ids)):
@@ -1091,12 +1177,12 @@ def api_get_run(handler, m):
         raise ApiError("找不到这轮运行。", 404)
     total = len(json.loads(run["case_ids"] or "[]"))
     base_done = conn.execute(
-        "SELECT COUNT(*) c FROM outputs WHERE run_id=? AND version_id=?",
+        "SELECT COUNT(*) c FROM outputs WHERE run_id=? AND version_id=? AND status<>'dispatching'",
         (run_id, run["base_version_id"])).fetchone()["c"]
     cand_done = None
     if run["candidate_version_id"]:
         cand_done = conn.execute(
-            "SELECT COUNT(*) c FROM outputs WHERE run_id=? AND version_id=?",
+            "SELECT COUNT(*) c FROM outputs WHERE run_id=? AND version_id=? AND status<>'dispatching'",
             (run_id, run["candidate_version_id"])).fetchone()["c"]
     pairs_judged = conn.execute(
         "SELECT COUNT(*) c FROM pairs WHERE run_id=? AND rating_a IS NOT NULL",
@@ -1104,6 +1190,11 @@ def api_get_run(handler, m):
     pairs_total = conn.execute(
         "SELECT COUNT(*) c FROM pairs WHERE run_id=?", (run_id,)).fetchone()["c"]
     public_run = dict(run)
+    if run["state"] == "paused_unknown":
+        interrupted = conn.execute("SELECT id,version_id FROM outputs WHERE run_id=? AND status='sent_unknown' "
+                                   "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+        if interrupted:
+            public_run.update(paused_output=interrupted["id"], paused_version=interrupted["version_id"])
     if public_run["verdict"]:
         public_run["verdict"] = json.dumps(compute_verdict(conn, run), ensure_ascii=False)
     conn.close()
@@ -1117,12 +1208,28 @@ def api_get_run(handler, m):
 def api_run_step(handler, m):
     run_id = int(m.group(1))
     is_cand = handler.path.endswith("/step/candidate")
+    body = jbody(handler)
     conn = db()
+    conn.execute("BEGIN IMMEDIATE")
     run = get_run(conn, run_id)
     if not run:
         conn.close()
         raise ApiError("找不到这轮运行。", 404)
-    if run["state"] in ("generating_base", "generating_candidate"):
+    if run["kind"] == "validate" and run["candidate_version_id"] == run["base_version_id"]:
+        conn.close()
+        raise ApiError("这轮考试的两个版本相同，不能继续。请选不同的版本重新建轮。", 409)
+    if body.get("skip_unknown") is not None and run["state"] != "paused_unknown":
+        conn.close()
+        raise ApiError("这条待核对记录已变化，请刷新。", 409)
+    if run["state"] == "paused_unknown":
+        interrupted = conn.execute("SELECT id,version_id FROM outputs WHERE run_id=? AND status='sent_unknown' "
+                                   "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+        if (not interrupted or type(body.get("skip_unknown")) is not int
+                or body["skip_unknown"] != interrupted["id"]
+                or interrupted["version_id"] != run["candidate_version_id" if is_cand else "base_version_id"]):
+            conn.close()
+            raise ApiError("该条费用未知。请先核对，再明确选择跳过该条；不会重发。", 409)
+    if run["state"] in ("generating_base", "generating_candidate", "stopping"):
         conn.close()
         raise ApiError("这一步已经在进行中，等它跑完就行。", 409)
     if run["state"] in ("comparing", "done"):
@@ -1132,7 +1239,7 @@ def api_run_step(handler, m):
         if not run["candidate_version_id"]:
             conn.close()
             raise ApiError("还没有要比较的新版本。")
-        allowed = {"ready", "rating_base", "candidate_ready", "paused_cap", "failed", "stopped"}
+        allowed = {"ready", "rating_base", "candidate_ready", "paused_cap", "paused_unknown", "failed", "stopped"}
         if run["kind"] == "explore" and run["state"] not in allowed:
             conn.close()
             raise ApiError("当前状态不能生成新版（%s）。" % run["state"])
@@ -1253,7 +1360,7 @@ def api_run_improve(handler, m):
                                 (run["base_version_id"],)).fetchone()
     outs = conn.execute(
         "SELECT o.usable, o.problem_note, o.content, c.input_text FROM outputs o"
-        " JOIN cases c ON c.id=o.case_id WHERE o.run_id=? AND o.version_id=? ORDER BY c.id",
+        " JOIN cases c ON c.id=o.case_id WHERE o.run_id=? AND o.version_id=? AND o.status='ok' ORDER BY c.id",
         (run_id, run["base_version_id"])).fetchall()
     conn.close()
     examples_txt = []
@@ -1280,16 +1387,11 @@ def api_run_improve(handler, m):
         % (base_version["content"], "\n\n".join(examples_txt), problem))
     result = call_llm(settings, [{"role": "system", "content": sys_prompt},
                                  {"role": "user", "content": user_prompt}],
-                      max_tokens=4000, temperature=0.4)
-    conn = db()
-    est = est_cost_of(settings, result["tokens_in"], result["tokens_out"]) if result["ok"] else None
-    ledger_add(conn, run_id, "优化·生成改进版", settings["model"], result["tokens_in"],
-               result["tokens_out"], est, "ok" if result["ok"] else "error",
-               (result.get("error") or "")[:200])
+                      max_tokens=4000, temperature=0.4, purpose="优化·生成改进版",
+                      run_id=run_id, consent=b)
     if not result["ok"]:
-        conn.commit()
-        conn.close()
         raise ApiError(result["error"], 502)
+    conn = db()
     text = result["content"]
     change_note, new_content = "", ""
     m1 = re.search(r"【改动说明】\s*(.+)", text)
@@ -1376,11 +1478,18 @@ def api_rate_pair(handler, m):
     if not (valid_usable(ra) and valid_usable(rb) and valid_pref(pref)):
         raise ApiError("评价取值不对。两边都要选，可以说「说不上来」。")
     conn = db()
-    row = conn.execute("SELECT run_id, output_a_id, output_b_id, a_is_candidate FROM pairs WHERE id=?",
-                       (pid,)).fetchone()
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute("SELECT run_id, output_a_id, output_b_id, a_is_candidate, rating_a, rating_b, preference "
+                       "FROM pairs WHERE id=?", (pid,)).fetchone()
     if not row:
         conn.close()
         raise ApiError("找不到这份比较。", 404)
+    # Once identities have been revealed, retries may read the same receipt, never change votes.
+    if row["rating_a"] is not None or row["rating_b"] is not None:
+        conn.close()
+        if (ra, rb, pref) == (row["rating_a"], row["rating_b"], row["preference"]):
+            return {"ok": True, "revealed": bool(row["a_is_candidate"])}
+        raise ApiError("这份比较已经提交，不能在揭晓身份后改评。请刷新查看。", 409)
     conn.execute("UPDATE pairs SET rating_a=?, rating_b=?, preference=?, judged_at=? WHERE id=?",
                  (ra, rb, pref, now(), pid))
     # 每边的"能不能用"同时落到 outputs 上，供结论统计使用
@@ -1430,7 +1539,7 @@ def api_save_trial(handler, m):
     conn.execute("UPDATE versions SET label='试用' WHERE id=?", (vid,))
     conn.commit()
     conn.close()
-    return {"ok": True, "message": "已存为试用版（未考试）。平时可以先在「用一用」里试它，攒够例子再考个试。"}
+    return {"ok": True, "message": "已存为试用版。日常用过的输入只能用于探索，考试请另备新材料。"}
 
 
 @route("GET", r"/api/exams")
@@ -1475,13 +1584,13 @@ def api_exams(handler, m):
 
 def pick_use_version(conn, prompt):
     if prompt["use_pref"] == "trial" and prompt["trial_version_id"]:
-        return prompt["trial_version_id"], "试用版（未考试）"
+        return prompt["trial_version_id"], "试用版（未独立验证）"
     if prompt["use_pref"] == "official" and prompt["official_version_id"]:
         return prompt["official_version_id"], "使用版（未独立验证）"
     if prompt["official_version_id"]:
         return prompt["official_version_id"], "使用版（未独立验证）"
     if prompt["trial_version_id"]:
-        return prompt["trial_version_id"], "试用版（未考试）"
+        return prompt["trial_version_id"], "试用版（未独立验证）"
     row = conn.execute("SELECT id, version_no FROM versions WHERE prompt_id=?"
                        " ORDER BY version_no DESC LIMIT 1", (prompt["id"],)).fetchone()
     return (row["id"], "v%d" % row["version_no"]) if row else (None, "")
@@ -1495,7 +1604,11 @@ def api_use_options(handler, m):
     for r in rows:
         p = conn.execute("SELECT * FROM prompts WHERE id=?", (r["id"],)).fetchone()
         vid, vlabel = pick_use_version(conn, p)
+        version = version_row(conn, vid, p["id"]) if vid else None
         out.append({"id": r["id"], "name": r["name"], "version_id": vid,
+                    "version_no": version["version_no"] if version else None,
+                    "version_hash": input_fingerprint(version["content"]) if version else None,
+                    "official_version_id": p["official_version_id"], "trial_version_id": p["trial_version_id"],
                     "version_label": vlabel, "use_pref": p["use_pref"]})
     conn.close()
     return {"ok": True, "options": out}
@@ -1523,25 +1636,30 @@ def api_use(handler, m):
         raise ApiError("这条提示词还没有任何版本。")
     version = version_row(conn, vid, pid)
     conn.close()
+    # Lightweight clients without a preview keep the old call contract. A displayed version
+    # must match both identity and content, even when a draft is edited in another tab.
+    if (("expected_version_id" in b and (type(b["expected_version_id"]) is not int
+                                         or b["expected_version_id"] != vid))
+            or ("expected_version_hash" in b and b["expected_version_hash"] != input_fingerprint(version["content"]))):
+        raise ApiError("版本已变化，未发送。请重新选择提示词或版本，核对后再生成。", 409)
     result = call_llm(s, [{"role": "user", "content": render_prompt(version["content"], text)}],
-                      max_tokens=2048, temperature=0.5)
+                      max_tokens=2048, temperature=0.5, purpose="日常使用", scope=[pid, vid], consent=b)
     conn = db()
-    est = est_cost_of(s, result["tokens_in"], result["tokens_out"]) if result["ok"] else None
+    known = result["outcome"] == "ok"
+    est = est_cost_of(s, result["tokens_in"], result["tokens_out"]) if known else None
     cur = conn.execute(
         "INSERT INTO usage_log(prompt_id, version_id, input_text, output_text, status, error,"
         " tokens_in, tokens_out, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
         (pid, vid, text, result.get("content"), "ok" if result["ok"] else "error",
          result.get("error"), result["tokens_in"], result["tokens_out"], now()))
     uid = cur.lastrowid
-    ledger_add(conn, None, "日常使用", s["model"], result["tokens_in"], result["tokens_out"],
-               est, "ok" if result["ok"] else "error", (result.get("error") or "")[:200])
     conn.commit()
     conn.close()
     if not result["ok"]:
         return {"ok": False, "use_id": uid, "message": result["error"]}
     return {"ok": True, "use_id": uid, "output": result["content"],
-            "version_label": vlabel,
-            "cost_note": ("本次约消耗 %d+%d tokens%s"
+            "prompt_id": pid, "version_id": vid, "version_no": version["version_no"], "version_label": vlabel,
+            "cost_note": "已收到输出，用量和费用待核对" if not known else ("本次约消耗 %d+%d tokens%s"
                           % (result["tokens_in"], result["tokens_out"],
                              ("，约 %.4f 元" % est) if est is not None else ""))}
 
@@ -1557,12 +1675,13 @@ def api_use_feedback(handler, m):
     if fb == "edited" and not edited:
         raise ApiError("选了「改了改」，把你改后的文本贴进来，方便下次对比。")
     conn = db()
+    conn.execute("BEGIN IMMEDIATE")
     row = conn.execute("SELECT * FROM usage_log WHERE id=?", (uid,)).fetchone()
     if not row:
         conn.close()
         raise ApiError("找不到这条使用记录。", 404)
-    case_id = None
-    if b.get("add_to_pool", True):
+    case_id = row["case_id"]
+    if b.get("add_to_pool", True) and case_id is None:
         cur = conn.execute(
             "INSERT INTO cases(prompt_id, input_text, reference_text, source, created_at)"
             " VALUES(?,?,?,?,?)",
@@ -1572,7 +1691,8 @@ def api_use_feedback(handler, m):
                  (fb, edited if fb == "edited" else None, case_id, uid))
     conn.commit()
     conn.close()
-    return {"ok": True, "message": "记下了。这条输入也存进了例子池，以后考个试可能会用到。"}
+    pool = "已存入例子池，可用于探索。" if case_id else "未存入例子池。"
+    return {"ok": True, "case_id": case_id, "message": pool + "日常用过的输入不作为新考题。"}
 
 
 @route("GET", r"/api/use/(\d+)")
@@ -1598,8 +1718,10 @@ def api_ledger(handler, m):
     month = conn.execute(
         "SELECT COUNT(*) n, COALESCE(SUM(est_cost),0) cost FROM ledger"
         " WHERE status='ok' AND ts LIKE ?", (now()[:7] + "%",)).fetchone()
+    pending = conn.execute("SELECT COUNT(*) FROM ledger WHERE status IN "
+                           "('sent_unknown', 'usage_unknown')").fetchone()[0]
     conn.close()
-    return {"ok": True, "entries": [dict(r) for r in rows],
+    return {"ok": True, "entries": [dict(r) for r in rows], "unconfirmed": pending,
             "total": {"requests": agg["n"], "tokens_in": agg["ti"],
                       "tokens_out": agg["to_"],
                       "cost_est": agg["cost"] if agg["cost"] else None},
@@ -1669,7 +1791,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (ConnectionResetError, BrokenPipeError):
                     return  # 客户端已断开，无需也不能再回错误响应
                 except ApiError as e:
-                    self._json({"ok": False, "message": e.msg}, e.code)
+                    self._json({"ok": False, "message": e.msg, "retry_of": e.retry_of}, e.code)
                 except Exception as e:  # noqa: BLE001 兜底，避免线程静默
                     self._json({"ok": False,
                                 "message": "程序内部出错了：%s" % e}, 500)
@@ -1736,7 +1858,12 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:  # noqa: BLE001
         pass
+    try:
+        workspace_lock = acquire_instance_lock(DB_PATH + ".service.lock")
+    except OSError:
+        sys.exit("无法独占工作区：请关闭其他实例或检查目录权限。")
     init_db()
+    recover_interrupted()
     port_arg = None
     if "--port" in sys.argv:
         port_arg = int(sys.argv[sys.argv.index("--port") + 1])
@@ -1755,6 +1882,9 @@ def main():
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已退出。")
+    finally:
+        httpd.server_close()
+        workspace_lock.close()
 
 
 if __name__ == "__main__":

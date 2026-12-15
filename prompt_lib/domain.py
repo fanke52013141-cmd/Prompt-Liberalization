@@ -17,6 +17,7 @@ from .core import (BizError, DEFAULT_ABCD_LEVELS, RATING_SPECIAL, RESOLUTION_STA
                    TASK_TEMPLATES, canonical_hash, new_id, now_iso, sha256_text,
                    template_draft)
 from .db import DB, get_db
+from .dataset_policy import UNKNOWN_SOURCE, source_assured, source_name_value
 
 MAX_TEXT_LEN = 20000
 SPLITS = ("dev", "select", "sealed_test")
@@ -134,11 +135,11 @@ class ProjectsService:
             conn.execute('DELETE FROM acceptance_jobs WHERE project_id=?', (pid,))
             for run in conn.execute(
                     "SELECT id FROM runs WHERE project_id=?", (pid,)).fetchall():
-                for t in ("ledger", "run_events", "run_rounds"):
+                for t in ("ledger", "run_events", "run_rounds", "gepa_metric_receipts"):
                     conn.execute(f"DELETE FROM {t} WHERE run_id=?", (run["id"],))
             for t in ("dataset_items", "sealed_artifacts", "import_batches", "split_manifests",
-                      "dataset_versions", "rubrics", "outputs", "annotations", "blind_pairs",
-                      "judges", "prompt_versions", "runs", "acceptance_reports", "releases",
+                      "dataset_versions", "rubrics", "outputs", "annotations", "blind_pairs", "inspector_contracts",
+                      "judges", "prompt_versions", "runs", "acceptance_reports", "release_requests", "releases",
                       "feedback", "tags", "expert_feedback", "rating_rules", "case_reviews", "dataset_exposures", "workflow_decisions", "learning_transfers"):
                 conn.execute(f"DELETE FROM {t} WHERE project_id=?", (pid,))
             for bid in batch_ids:
@@ -280,16 +281,16 @@ class ProjectsService:
             actions.append(act("正式验证（独立验证）", False, miss, "P11"))
         # 正式采用资格以报告的四层结论为准（与 eligibility 一致，避免页面互相矛盾）
         if verified is not None and verified["decision"] == "verified_improvement":
-            erow = self.db.one("SELECT eligibility FROM acceptance_reports WHERE id=?",
-                               (verified["id"],))
-            elig = (erow["eligibility"] or "") if erow else ""
-            if "可正式采用" in elig:
+            from .runs import AcceptanceService
+            erow = AcceptanceService(self.db).get(verified["id"])
+            elig = erow["eligibility"] if erow["evidence_grade"] == "business" else erow["evidence_note"]
+            if erow["formal_eligible"]:
                 actions.append(act("正式采用", True,
                                    [f"验证有效报告（{verified['id']}）全部门槛通过，确认后更新正式指针"],
                                    "P13"))
             else:
                 actions.append(act("正式采用", False,
-                                   [f"验证有效报告（{verified['id']}）存在，但 {elig or '门槛未全通过'}"],
+                                   [f"历史报告（{verified['id']}）存在，但 {elig or '门槛未全通过'}"],
                                    "P12"))
         else:
             actions.append(act("正式采用", False,
@@ -314,6 +315,7 @@ class DataService:
         self._project(pid)
         contract = self._contract(pid)
         rows, errors = [], []
+        content = content.removeprefix("\ufeff")
         if fmt == "jsonl":
             for i, line in enumerate(content.splitlines(), 1):
                 line = line.strip()
@@ -326,6 +328,14 @@ class DataService:
         elif fmt == "csv":
             reader = csv.DictReader(io.StringIO(content))
             mapping = field_map or {}
+            if any(not isinstance(value, str) or not value.strip() for value in mapping.values()):
+                raise BizError("FIELD_MAP_INVALID", "CSV 字段映射必须是非空字段名。", status=422)
+            targets = [mapping.get(col, col) for col in (reader.fieldnames or [])]
+            targets = [col if col.startswith(("runtime:", "eval:")) or col in
+                       ("case_id", "source_group_id", "origin", "scene_tags")
+                       else "runtime:" + col for col in targets]
+            if len(set(targets)) != len(targets):
+                raise BizError("FIELD_MAP_INVALID", "CSV 字段映射重复，不能覆盖来源、输入或参考。", status=422)
             for i, raw in enumerate(reader, 2):
                 row = {}
                 for col, val in raw.items():
@@ -349,16 +359,27 @@ class DataService:
         seen_ids: set = set()
         valid = []
         for i, row in rows:
+            if not isinstance(row, dict):
+                errors.append({"line": i, "reasons": ["案例必须是对象"]})
+                continue
             errs = []
             case_id = str(row.get("case_id") or "").strip()
             if not case_id:
                 errs.append("缺少 case_id")
             elif case_id in seen_ids:
                 errs.append(f"重复ID：{case_id}")
-            ri = row.get("runtime_input") or {}
-            eo = row.get("evaluation_only") or {}
+            ri = row.get("runtime_input", {})
+            eo = row.get("evaluation_only", {})
+            if not isinstance(ri, dict) or not isinstance(eo, dict):
+                errors.append({"line": i, "case_id": case_id, "reasons": ["运行时输入与参考必须是对象"]})
+                continue
+            source = source_name_value(row.get("source_group_id"))
+            if source is None:
+                errs.append("来源组必须为有效名称，缺失请留空并在冻结前核对")
             for f in required:
-                if not str(ri.get(f) or "").strip():
+                value = ri.get(f)
+                # Numeric zero is a valid measurement, not a missing answer.
+                if type(value) not in (int, float) and not str(value or "").strip():
                     errs.append(f"缺少必填运行时字段：{f}")
             for f in ri:
                 if f not in runtime_names:
@@ -374,14 +395,17 @@ class DataService:
             else:
                 seen_ids.add(case_id)
                 valid.append({"case_id": case_id,
-                              "source_group_id": str(row.get("source_group_id") or case_id),
-                              "origin": origin,
-                              "scene_tags": row.get("scene_tags") or "",
+                              "source_group_id": source or UNKNOWN_SOURCE,
+                              "source_assurance": "declared" if source else "missing",
+                              "origin": origin, "origin_declared": int(bool(row.get("origin"))),
+                              "scene_tags": str(row.get("scene_tags") or ""),
                               "runtime_input": ri, "evaluation_only": eo})
-        content_hash = sha256_text(content)
-        preview_hash = canonical_hash({"project": pid, "content_hash": content_hash,
-                                       "field_map": field_map or {}, "n_valid": len(valid)})
+        # Bind the exact validated rows (including provenance), not a lossy second API parse.
+        source = {"project": pid, "content_hash": sha256_text(content), "format": fmt,
+                  "field_map": field_map or {}, "valid": valid}
+        preview_hash = canonical_hash(source)
         with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT * FROM import_batches WHERE project_id=? AND preview_hash=?",
                 (pid, preview_hash)).fetchone()
@@ -394,6 +418,8 @@ class DataService:
                 (bid, pid, preview_hash, source_name, len(rows), len(valid),
                  json.dumps(errors, ensure_ascii=False), json.dumps([], ensure_ascii=False),
                  now_iso()))
+            conn.execute("INSERT INTO settings(key,value_json,updated_at) VALUES(?,?,?)",
+                         (f"src:{bid}", json.dumps(source, ensure_ascii=False), now_iso()))
         return self.get_batch(bid)
 
     def get_batch(self, bid: str) -> dict:
@@ -418,34 +444,40 @@ class DataService:
         if batch["committed"]:
             return batch  # 幂等返回
         exclude = set(exclude_case_ids or [])
-        # 预览后修改源文件 -> content hash 变化 -> 拒绝提交
-        src = self.db.one("SELECT value_json FROM settings WHERE key=?", (f"src:{batch_id}",))
-        if src is not None and jloads(src["value_json"], "") != batch["preview_hash"]:
-            pass  # hash 存储在 preview_hash 本身，见 preview_import
         contract = self._contract(pid)
         runtime_names = [f["name"] for f in contract.get("runtime_fields", [])]
-        version = self._next_version(pid, "dataset_versions")
         vid = new_id("dsv")
         kept, excluded_rows = [], []
-        # 重新校验排除清单必须来自有效行
         with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self.get_batch(batch_id)["committed"]:
+                return self.get_batch(batch_id)
+            version = self._next_version(pid, "dataset_versions")
+            valid = self._batch_valid_items(batch_id)
+            if not exclude <= {item["case_id"] for item in valid}:
+                raise BizError("IMPORT_EXCLUSION_INVALID", "排除项不属于本次有效预览。", status=422)
             conn.execute("UPDATE import_batches SET committed=1 WHERE id=?", (batch_id,))
-            for item in self._batch_valid_items(batch_id):
+            for item in valid:
                 if item["case_id"] in exclude:
                     excluded_rows.append(item["case_id"])
                     continue
+                if conn.execute("SELECT 1 FROM dataset_items WHERE project_id=? AND case_id=?",
+                                (pid, item["case_id"])).fetchone():
+                    raise BizError("DATA_CASE_EXISTS", "项目中已存在同名案例，不能覆盖现有材料。", status=409)
                 iid = new_id("case")
                 ri = {k: v for k, v in item["runtime_input"].items() if k in runtime_names}
+                if ri != item["runtime_input"]:
+                    raise BizError("PREVIEW_HASH_MISMATCH", "项目输入契约已变化，请重新预览。", status=409)
                 eo = item["evaluation_only"]
                 ch = canonical_hash({"ri": ri, "eo": eo, "case": item["case_id"]})
                 conn.execute(
                     "INSERT INTO dataset_items(id,project_id,case_id,source_group_id,origin,"
                     "runtime_input_json,evaluation_only_json,split,scene_tags,eval_status,"
-                    "content_hash,version_id,created_at)"
-                    " VALUES(?,?,?,?,?,?,?,'unassigned',?, 'none', ?, ?, ?)",
+                    "content_hash,version_id,created_at,source_assurance,origin_declared)"
+                    " VALUES(?,?,?,?,?,?,?,'unassigned',?, 'none', ?, ?, ?, ?, ?)",
                     (iid, pid, item["case_id"], item["source_group_id"], item["origin"],
                      json.dumps(ri, ensure_ascii=False), json.dumps(eo, ensure_ascii=False),
-                     item["scene_tags"], ch, vid, now_iso()))
+                     item["scene_tags"], ch, vid, now_iso(), item["source_assurance"], item["origin_declared"]))
                 kept.append(iid)
             conn.execute(
                 "INSERT INTO dataset_versions(id,project_id,version_no,note,snapshot_json,hash,created_at)"
@@ -459,22 +491,16 @@ class DataService:
         return self.get_batch(batch_id)
 
     def _batch_valid_items(self, batch_id: str) -> list[dict]:
-        """重新解析源内容（保存在受限区 settings，演示实现）。"""
-        src = self.db.one("SELECT value_json FROM settings WHERE key=?", (f"src:{batch_id}",))
-        if src is None:
-            return []
-        payload = jloads(src["value_json"], {})
-        if payload.get("preview_hash") != self.get_batch(batch_id)["preview_hash"]:
+        """Older unbound previews must be previewed again, never promoted silently."""
+        row = self.db.one("SELECT value_json FROM settings WHERE key=?", (f"src:{batch_id}",))
+        source = jloads(row["value_json"], None) if row else None
+        batch = self.get_batch(batch_id)
+        if (not isinstance(source, dict) or canonical_hash(source) != batch["preview_hash"]
+                or source.get("project") != batch["project_id"] or not isinstance(source.get("valid"), list)
+                or len(source["valid"]) != batch["valid"]):
             raise BizError("PREVIEW_HASH_MISMATCH",
                            "预览后源内容已变化，提交被拒绝；请重新预览（TC007）", status=409)
-        return payload.get("valid", [])
-
-    def store_source(self, batch_id: str, preview_hash: str, valid_items: list[dict]) -> None:
-        """把预览的有效行保存到受限区，提交时复核 hash。"""
-        self.db.execute(
-            "INSERT OR REPLACE INTO settings(key,value_json,updated_at) VALUES(?,?,?)",
-            (f"src:{batch_id}", json.dumps({"preview_hash": preview_hash, "valid": valid_items},
-                                           ensure_ascii=False), now_iso()))
+        return source["valid"]
 
     def _audit_import(self, pid: str, batch_id: str, n: int) -> None:
         self.db.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at)"
@@ -499,17 +525,41 @@ class DataService:
         total = self.db.one(f"SELECT COUNT(*) AS c FROM dataset_items WHERE {' AND '.join(cond)}",
                             tuple(params))["c"]
         rows = self.db.query(
-            f"SELECT * FROM dataset_items WHERE {' AND '.join(cond)}"
+            f"SELECT *, EXISTS(SELECT 1 FROM sealed_artifacts a WHERE a.item_id=dataset_items.id) AS sealed "
+            f"FROM dataset_items WHERE {' AND '.join(cond)}"
             f" ORDER BY case_id LIMIT ? OFFSET ?", tuple(params + [size, (page - 1) * size]))
         items = []
         for r in rows:
             items.append({"id": r["id"], "case_id": r["case_id"],
                           "source_group_id": r["source_group_id"], "origin": r["origin"],
+                          "source_assured": source_assured(r), "origin_declared": bool(r["origin_declared"]),
+                          "sealed": bool(r["sealed"]),
                           "split": r["split"], "scene_tags": r["scene_tags"],
                           "eval_status": r["eval_status"],
                           "runtime_input": jloads(r["runtime_input_json"], {}),
                           "content_hash": r["content_hash"], "created_at": r["created_at"]})
         return {"items": items, "total": total, "page": page, "size": size}
+
+    def group_metadata(self, pid: str, *, exam: bool = False) -> dict:
+        """Whole-project source selection, without exposing task or reference text."""
+        from .dataset_policy import evidence_partition
+        self._project(pid)
+        condition = "a.access_state='sealed'" if exam else "(a.item_id IS NULL OR a.access_state='sealed')"
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT i.*,a.sha256 FROM dataset_items i LEFT JOIN sealed_artifacts a ON i.id=a.item_id "
+                f"WHERE i.project_id=? AND {condition} ORDER BY i.source_group_id,i.id", (pid,)).fetchall()
+            # Planning considers the entire active pool together before any split.
+            # Do not block the data table itself, which is needed for remediation.
+            partition = evidence_partition(conn, pid, rows, planning=not exam)
+            fields = ("id", "case_id", "source_group_id", "origin", "split")
+            items = [{**{k: row[k] for k in fields},
+                      **({"sha256": row["sha256"]} if exam else {}),
+                      "effective_group": partition["groups"][row["id"]],
+                      "source_assured": source_assured(row),
+                      "origin_declared": bool(row["origin_declared"])} for row in rows]
+            return {"items": items, **{key: partition[key] for key in
+                                      ("group_n", "unconfirmed_n", "duplicate_n", "item_n")}}
 
     def get_item_runtime(self, pid: str, item_id: str) -> dict:
         """生成/评价使用的视图：只含 runtime_input，绝不含 evaluation_only（BR01/TC009）。"""
@@ -535,12 +585,16 @@ class DataService:
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for case_id, group in assignments.items():
+                group = source_name_value(group)
+                if not group:
+                    raise BizError("SOURCE_GROUP_INVALID", "请填写已核对的非空来源，不能用空值代替。", status=422)
                 sealed = conn.execute("SELECT i.source_group_id FROM dataset_items i JOIN sealed_artifacts a ON a.item_id=i.id "
                                       "WHERE i.project_id=? AND i.case_id=?", (pid, case_id)).fetchone()
                 if sealed and sealed["source_group_id"] != str(group):
                     raise BizError("SEALED_ARTIFACT_LOCKED", "封存来源已固定，不能通过重新分组改变其独立性。", status=409)
-                conn.execute("UPDATE dataset_items SET source_group_id=? WHERE project_id=? AND case_id=?",
-                             (str(group), pid, case_id))
+                if not sealed:
+                    conn.execute("UPDATE dataset_items SET source_group_id=?,source_assurance='declared' "
+                                 "WHERE project_id=? AND case_id=?", (group, pid, case_id))
         return {"updated": len(assignments)}
 
     def assign_split(self, pid: str, case_ids: list[str], split: str) -> dict:
@@ -576,7 +630,9 @@ class DataService:
             if not rows:
                 raise BizError("NO_DATA", "没有可冻结的案例：请先导入并分配用途")
             from .dataset_policy import material, validate_partition
-            validate_partition(conn, pid, rows)
+            partition = validate_partition(conn, pid, rows)
+            counts = {"groups": partition["group_n"], "unconfirmed_n": partition["unconfirmed_n"],
+                      "duplicate_n": partition["duplicate_n"]}
             snapshot = {"item_ids": [r["id"] for r in rows], "bindings": [
                 {key: r[key] for key in ("id", "split", "source_group_id", "content_hash")} for r in rows]}
             version_hash = canonical_hash(snapshot)
@@ -587,7 +643,7 @@ class DataService:
             for existing in old:
                 if jloads(existing["weights_json"], {}) == (weights or {}):
                     return {"manifest_id": existing["id"], "dataset_version_id": existing["dataset_version_id"],
-                            "groups": len({r["source_group_id"] for r in rows}),
+                            **counts,
                             "sealed_test_items": sum(r["split"] == "sealed_test" for r in rows), "idempotent": True}
             vid, mid = new_id("dsv"), new_id("man")
             version = self._next_version(pid, "dataset_versions")
@@ -614,7 +670,7 @@ class DataService:
                 conn.execute("UPDATE dataset_items SET version_id=? WHERE id=?", (vid, r["id"]))
             conn.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at) VALUES(?,?,?,?,?,?)",
                          (new_id("aud"), "system", "manifest.freeze", mid, gm_hash, now_iso()))
-        return {"manifest_id": mid, "dataset_version_id": vid, "groups": len(set(group_list.values())),
+        return {"manifest_id": mid, "dataset_version_id": vid, **counts,
                 "sealed_test_items": sum(1 for r in rows if r["split"] == "sealed_test")}
 
     def _snapshot_version(self, pid: str, rows, note: str) -> str:
@@ -722,14 +778,15 @@ class RubricService:
                 self.db.query("SELECT id FROM rubrics WHERE project_id=? ORDER BY version_no", (pid,))]
 
     def update_draft(self, rid: str, schema: dict) -> dict:
-        cur = self.get(rid)
-        if cur["status"] != "draft":
-            raise BizError("RUBRIC_IMMUTABLE",
-                           "已发布版本不可覆盖修改（BR02）；修改会产生新版本", status=409)
-        h = canonical_hash(schema)
-        self.db.execute("UPDATE rubrics SET schema_json=?, hash=? WHERE id=?",
-                        (json.dumps(schema, ensure_ascii=False), h, rid))
-        return self.get(rid)
+        # Publishing and updating must not interleave around the status check.
+        with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self.get(rid)["status"] != "draft":
+                raise BizError("RUBRIC_IMMUTABLE",
+                               "已发布版本不可覆盖修改（BR02）；修改会产生新版本", status=409)
+            conn.execute("UPDATE rubrics SET schema_json=?, hash=? WHERE id=?",
+                         (json.dumps(schema, ensure_ascii=False), canonical_hash(schema), rid))
+            return self.get(rid)
 
     def publish(self, rid: str) -> dict:
         with self.db.tx() as conn:
@@ -799,7 +856,7 @@ class PromptService:
     def create_version(self, pid: str, name: str, body: str, frozen_segments: list[dict] | None,
                        variables: list[str] | None, params: dict | None,
                        parent_id: str = "", origin: str = "manual",
-                       hypothesis: str = "") -> dict:
+                       hypothesis: str = "", *, conn=None) -> dict:
         self._project(pid)
         contract = self._contract(pid)
         runtime_names = [f["name"] for f in contract.get("runtime_fields", [])]
@@ -807,12 +864,21 @@ class PromptService:
         if bad_vars:
             raise BizError("VARIABLE_NOT_ALLOWED",
                            f"模板变量必须在运行时白名单内：非法 {bad_vars}（BR01/TC027）")
+        if origin in ("gepa", "optimizer"):
+            if not parent_id:
+                raise BizError("CANDIDATE_CONTRACT_CHANGED", "优化生成的版本需要明确父版本。")
+            self.validate_candidate(self.get(parent_id), {
+                "project_id": pid, "body": body, "variables": variables or [],
+                "params": params or {}, "frozen_segments": frozen_segments or []})
         row = self.db.one("SELECT COALESCE(MAX(version_no),0)+1 AS n FROM prompt_versions"
                           " WHERE project_id=? AND name=?", (pid, name))
         h = canonical_hash({"body": body, "frozen": frozen_segments or [],
                             "variables": variables or [], "params": params or {}})
         pvid = new_id("pv")
-        self.db.execute(
+        # A search can commit the version and its owning checkpoint together.
+        # Never use db.execute inside the caller's transaction: it would commit early.
+        execute = conn.execute if conn is not None else self.db.execute
+        execute(
             "INSERT INTO prompt_versions(id,project_id,name,version_no,parent_id,frozen_segments_json,"
             "body,variables_json,params_json,hash,origin,hypothesis,created_at)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -845,14 +911,8 @@ class PromptService:
 
     def validate_candidate(self, base: dict, candidate: dict) -> None:
         """冻结段与变量白名单校验：在任何收费请求发出前调用（TC027）。"""
-        bf = {s.get("name"): s.get("text") for s in base.get("frozen_segments", [])}
-        cf = {s.get("name"): s.get("text") for s in candidate.get("frozen_segments", [])}
-        changed = [k for k in bf if k in cf and bf[k] != cf[k]]
-        added = [k for k in cf if k not in bf]
-        if changed or added:
-            raise BizError("FROZEN_COMPONENT_CHANGED",
-                           f"候选修改了冻结组件：{changed or added}。冻结段由服务端拼接，不可改写"
-                           "（BR02/TC027），未发出任何收费请求")
+        from .candidate_guard import validate_edit
+        validate_edit(base, candidate)
         contract = self._contract(candidate["project_id"])
         runtime_names = [f["name"] for f in contract.get("runtime_fields", [])]
         bad = [v for v in candidate.get("variables", []) if v not in runtime_names]
@@ -860,12 +920,15 @@ class PromptService:
             raise BizError("VARIABLE_NOT_ALLOWED", f"候选新增了白名单外变量：{bad}")
 
     def diff(self, a_id: str, b_id: str) -> dict:
+        from .candidate_guard import body_diff
         a, b = self.get(a_id), self.get(b_id)
         return {"a": {"id": a["id"], "version_no": a["version_no"]},
                 "b": {"id": b["id"], "version_no": b["version_no"]},
                 "body_changed": a["body"] != b["body"],
                 "params_changed": a["params"] != b["params"],
                 "frozen_changed": a["frozen_segments"] != b["frozen_segments"],
+                "variables_changed": a["variables"] != b["variables"],
+                "body_diff": body_diff(a["body"], b["body"]),
                 "a_body": a["body"], "b_body": b["body"]}
 
     def _project(self, pid: str) -> None:
@@ -1037,6 +1100,8 @@ class JudgeService:
             result=calibration_decision({'n':0,'per_dim':{}},model_config['calibration_policy'])
             if any(reason in ('POLICY_NOT_FROZEN','POLICY_INVALID') for reason in result['reasons']):
                 raise BizError('CALIBRATION_POLICY_INVALID','评分准入门槛缺失、类型或范围无效',status=422)
+        if model_config.get("metric") and (model_config.get("calibration_policy") or {}).get("blind_recheck"):
+            raise BizError("BLIND_RECHECK_NOT_APPLICABLE", "确定性指标不使用模型盲评复判", status=422)
         if 'severity_calibration_policy' in model_config:
             from prompt_core.evaluation import severity_rules
             from prompt_core.severity_calibration import audit_severity
@@ -1078,13 +1143,15 @@ class JudgeService:
             raise BizError("NOT_FOUND", "项目不存在", status=404)
 
     def calibrate(self, jid: str, build_refs: list[str], audit_refs: list[str],
-                  run_id: str = "") -> dict:
+                  run_id: str = "", *, confirm_recheck_calls: int | None = None) -> dict:
         """构建/审计校准。构建集与审计集来源必须隔离（TC021）。
 
         build_refs / audit_refs 为 output_id 列表，人工 gold 标注必须已核验（TC020）。
         """
-        from .engine import evaluate_once
+        from .calibration_recheck import audit_hash, evidence_hash, preflight
         judge = self.get(jid)
+        policy = judge["model_config"].get("calibration_policy") or {}
+        recheck = policy.get("blind_recheck")
         rubric = self.db.one("SELECT * FROM rubrics WHERE id=?", (judge["rubric_id"],))
         if rubric is None:
             raise BizError("NOT_FOUND", "评价标准不存在", status=404)
@@ -1096,34 +1163,32 @@ class JudgeService:
                            "('human_verified','adjudicated') AND source!='human_severity'", (oid,)) is None:
                 raise BizError("GOLD_NOT_VERIFIED", "校准输出必须先有人工核验的金标", status=422)
 
-        def group_of(oid: str) -> str:
-            row = self.db.one(
-                "SELECT i.source_group_id AS g FROM outputs o JOIN dataset_items i ON i.id=o.item_id"
-                " WHERE o.id=?", (oid,))
-            if row is None or not row["g"]:
-                raise BizError("AUDIT_SOURCE_MISSING", "校准输出必须绑定有来源的任务输入", status=422)
-            owner = self.db.one("SELECT project_id FROM outputs WHERE id=?", (oid,))
-            if owner["project_id"] != judge["project_id"]:
-                raise BizError("AUDIT_PROJECT_MISMATCH", "校准输出必须属于评价器的项目", status=422)
-            return row["g"]
+        from .dataset_policy import calibration_groups
+        with self.db._lock:
+            keys = calibration_groups(self.db._conn, judge["project_id"], build_refs + audit_refs)
 
         for refs in (build_refs, audit_refs):
-            groups = list(map(group_of, refs))
+            groups = [keys[oid] for oid in refs]
             if len(set(groups)) != len(groups):
                 raise BizError("AUDIT_DUPLICATE_SOURCE", "首版校准每个来源只能选一个输出，避免重复计算支持量", status=422)
 
-        overlap = sorted(set(map(group_of, build_refs)) & set(map(group_of, audit_refs)))
+        overlap = {keys[oid] for oid in build_refs} & {keys[oid] for oid in audit_refs}
         if overlap:
             raise BizError("SOURCE_OVERLAP",
-                           f"构建集与审计集存在同来源：{overlap}。审计独立性被破坏，拒绝校准（TC021）",
+                           "构建集与审计集存在同来源或重复输入，拒绝校准（TC021）。",
                            status=422)
+
+        if recheck:
+            evidence = evidence_hash(self.db, judge["project_id"], rubric["id"], build_refs, audit_refs)
+        elif confirm_recheck_calls is not None:
+            raise BizError("BLIND_RECHECK_NOT_FROZEN", "当前评价器未冻结复判门槛，不能临时开启", status=422)
 
         def collect(refs: list[str]) -> list[dict]:
             out = []
             for oid in refs:
                 ann = self.db.one(
                     "SELECT * FROM annotations WHERE output_id=? AND gold_status IN"
-                    " ('human_verified','adjudicated') AND source!='human_severity' ORDER BY created_at DESC", (oid,))
+                    " ('human_verified','adjudicated') AND source!='human_severity' ORDER BY created_at DESC,rowid DESC", (oid,))
                 if ann is None:
                     raise BizError("GOLD_NOT_VERIFIED",
                                    f"输出 {oid} 没有人工核验的gold标注；模型预标注不能作为gold（TC020）")
@@ -1140,8 +1205,14 @@ class JudgeService:
         from .judge_binding import freeze_evaluator, evaluator_binding
         model_config = freeze_evaluator(judge["model_config"])
         binding = evaluator_binding(self.db, rubric["id"], model_config)
+        if recheck:
+            preflight(audit, dims, policy, confirm_recheck_calls)
+            run_id = run_id or new_id("cal")
         metrics = {"build": self._score_set(build, dims, model_config, rubric["id"], run_id),
-                   "audit": self._score_set(audit, dims, model_config, rubric["id"], run_id)}
+                   "audit": self._score_set(audit, dims, model_config, rubric["id"], run_id,
+                                             **({"recheck": recheck} if recheck else {}))}
+        if recheck:
+            metrics["blind_evidence_hash"] = evidence
         low_support = metrics["audit"]["n"] < 5
         metrics["limits"] = {"low_support": low_support,
                              "note": "审计样本不足5条时不能声称全面可靠（TC022）" if low_support else ""}
@@ -1155,8 +1226,15 @@ class JudgeService:
             conn.execute('BEGIN IMMEDIATE')
             current=conn.execute('SELECT * FROM judges WHERE id=?',(jid,)).fetchone()
             if (not current or current['rubric_id']!=rubric['id'] or
+                    jloads(current["model_config_json"], {}) != judge["model_config"] or
                     evaluator_binding(self.db,rubric['id'],jloads(current['model_config_json'],{}))!=binding):
                 raise BizError('CALIBRATION_CONTEXT_CHANGED','校准期间当前模型配置或标准发生变化，不保存旧校准',status=409)
+            if recheck:
+                if evidence_hash(self.db, judge["project_id"], rubric["id"], build_refs, audit_refs) != evidence:
+                    raise BizError("CALIBRATION_CONTEXT_CHANGED", "校准期间人工金标或输入已变化，结果未保存", status=409)
+                conn.execute("INSERT INTO audit_log(id,actor,action,target,payload_hash,created_at) VALUES(?,?,?,?,?,?)",
+                             (new_id("aud"), "local_user", "judge.blind_calibration", jid,
+                              audit_hash(metrics), now_iso()))
             previous=jloads(current['metrics_json'],{})
             if previous.get('severity_audit'):
                 metrics['severity_audit']=previous['severity_audit']
@@ -1169,18 +1247,32 @@ class JudgeService:
         return self.get(jid)
 
     def _score_set(self, rows: list[dict], dims: list[str], model_config: dict,
-                   rubric_id: str, run_id: str) -> dict:
+                   rubric_id: str, run_id: str, *, recheck=None) -> dict:
         from .engine import evaluate_once
         per_dim = {d: {"n": 0, "exact": 0, "within1": 0, "abstain": 0,
                        "confusion": [[0] * 4 for _ in range(4)],
                        "zero_score_support": 0, "zero_score_recall": None} for d in dims}
         n = len(rows)
-        for row in rows:
+        observations = []
+        for index, row in enumerate(rows):
             out = self.db.one("SELECT item_id FROM outputs WHERE id=?", (row["output_id"],))
             context = DataService(self.db).get_item_full(out["item_id"]) if out else {}
-            scored = evaluate_once(row["text"], rubric_id, model_config, run_id=run_id,
-                                   task_input=context.get("runtime_input", {}),
-                                   evaluation_reference=context.get("evaluation_only", {}))
+            def judge_once(*, swap=False):
+                return evaluate_once(row["text"], rubric_id, model_config, run_id=run_id,
+                                     task_input=context.get("runtime_input", {}),
+                                     evaluation_reference=context.get("evaluation_only", {}),
+                                     **({"swap_reference": swap, "physical_attempts": 1,
+                                         "pause_on_unconfirmed": True} if recheck else {}))
+
+            scored = judge_once()
+            if recheck:
+                # Keep the verified labels local. Alternate the two recheck orders
+                # across independent groups; each physical request gets its own receipt.
+                entry = {"human": row["human"], "first": scored.get("scores", {}) if not scored.get("abstain") else {}}
+                for kind in (("repeat", "swapped") if index % 2 == 0 else ("swapped", "repeat")):
+                    extra = judge_once(swap=kind == "swapped")
+                    entry[kind] = extra.get("scores", {}) if not extra.get("abstain") else {}
+                observations.append(entry)
             if scored.get("abstain"):
                 for d in dims:
                     per_dim[d]["abstain"] += 1
@@ -1208,7 +1300,11 @@ class JudgeService:
                     pd["zero_score_recall"] = round((pd["zero_score_recall"] or 0) / pd["zero_score_support"], 4)
                 else:
                     pd["zero_score_recall"] = None  # 0分识别统计不是严重问题召回。
-        return {"n": n, "per_dim": per_dim}
+        result = {"n": n, "per_dim": per_dim}
+        if recheck:
+            from prompt_core.calibration import assess_blind_reliability
+            result["blind_recheck"] = assess_blind_reliability(observations, dims, recheck)
+        return result
 
 
 # ---------------------------------------------------------------- 专家意见与标签（优化1.0 §6.3/§6.4）

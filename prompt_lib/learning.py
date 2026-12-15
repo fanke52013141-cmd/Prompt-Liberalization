@@ -82,9 +82,9 @@ class LearningService:
             content_hash=canonical_hash({'ri':payload['runtime_input'],'eo':payload['evaluation_only'],'case':case_id})
             conn.execute('INSERT INTO dataset_versions(id,project_id,version_no,note,snapshot_json,hash,created_at) VALUES(?,?,?,?,?,?,?)',
                          (vid,pid,version,'已结束验收材料转入开发',json.dumps({'item_ids':[iid],'report_id':report_id,'original_item_id':original['id']}),content_hash,timestamp))
-            conn.execute("INSERT INTO dataset_items(id,project_id,case_id,source_group_id,origin,runtime_input_json,evaluation_only_json,split,scene_tags,content_hash,version_id,created_at) VALUES(?,?,?,?,?,?,?,'dev',?,?,?,?)",
+            conn.execute("INSERT INTO dataset_items(id,project_id,case_id,source_group_id,origin,runtime_input_json,evaluation_only_json,split,scene_tags,content_hash,version_id,created_at,source_assurance,origin_declared) VALUES(?,?,?,?,?,?,?,'dev',?,?,?,?,?,?)",
                          (iid,pid,case_id,original['source_group_id'],original['origin'],json.dumps(payload['runtime_input'],ensure_ascii=False),
-                          json.dumps(payload['evaluation_only'],ensure_ascii=False),original['scene_tags'],content_hash,vid,timestamp))
+                          json.dumps(payload['evaluation_only'],ensure_ascii=False),original['scene_tags'],content_hash,vid,timestamp,original['source_assurance'],original['origin_declared']))
             conn.execute("INSERT INTO expert_feedback(id,project_id,item_id,problem,expected,severity,status,source,remark,created_at,updated_at) VALUES(?,?,?,?,?,'normal','pending','acceptance_learning',?,?,?)",
                          (fid,pid,iid,problem,expected,'原验收报告 '+report_id+'；原案例 '+original['id']+'；用户确认的观察，不自动证明根因',timestamp,timestamp))
             bind_search_use(conn,pid,iid,'learning:'+report_id,'learning')

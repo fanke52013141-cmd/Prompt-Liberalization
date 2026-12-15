@@ -46,8 +46,18 @@ def test_uncertain_network_error_cannot_release_budget_for_retry(client):
                           "search_limit": 3000, "acceptance_limit": 0})
     provider = SimpleNamespace(complete=Mock(side_effect=ProviderError("NETWORK", "timeout", retryable=True)))
     with patch("prompt_lib.engine._get_provider", return_value=provider):
-        with pytest.raises(BizError) as error:
+        with pytest.raises(ProviderError) as lost:
             invoke(db, budget, "network-test")
+        assert lost.value.outcome == "sent_unknown"
+        with pytest.raises(BizError) as blocked:
+            invoke(db, budget, "network-test")
+        assert blocked.value.code == "CALL_RESULT_UNCONFIRMED"
+        # No second request is authorized. A different request still cannot use
+        # the funds held against the first one.
+        with pytest.raises(BizError) as error:
+            call_model(db, "generation", {"connection_id": "conn_mock"},
+                       [{"role": "user", "content": "other"}], {}, "network-test", "b", "search",
+                       budget, Ledger(db))
         assert error.value.code == "BUDGET_EXHAUSTED"
     assert provider.complete.call_count == 1
     assert db.one("SELECT status FROM ledger WHERE run_id='network-test'")["status"] == "sent_unknown"

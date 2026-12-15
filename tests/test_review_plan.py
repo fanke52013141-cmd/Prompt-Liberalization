@@ -14,7 +14,7 @@ from conftest import (setup_project_with_data, start_run, wait_run)  # noqa: E40
 
 
 def _complete_run_with_kept(client, s):
-    run = start_run(client, s["pid"], s["prompt_id"], s["rubric_id"],
+    run = start_run(client, s["pid"], s["prompt_id"], s["rubric_id"], final_source='demo',
                     dev_ids=s["item_ids"][:6], max_candidates=2)
     assert run["state"] == "completed", run
     kept = [c for c in run["candidates"] if c["decision"] == "kept"]
@@ -30,7 +30,7 @@ def _accept(client, rid):
 
 def test_tc063_different_candidate_rejected_with_binding_info(client):
     """TC063：考题已绑定候选A后，候选B（含保留基线）不能再获得新独立证明，错误含绑定信息。"""
-    s = setup_project_with_data(client)
+    s = setup_project_with_data(client, demo=True)
     run, target = _complete_run_with_kept(client, s)
     original_batch=[item['id'] for item in client.get(f"/workflow-api/v1/projects/{s['pid']}/exam-materials").json()['items']]
     rep = _accept(client, run["id"])
@@ -41,7 +41,7 @@ def test_tc063_different_candidate_rejected_with_binding_info(client):
     assert rep2.json()["id"] == rep.json()["id"]
     assert rep2.json().get("idempotent") is True
     # 另一个运行锁定不同候选（保留基线）再申请 → 拒绝并给出绑定报告
-    run2 = start_run(client, s["pid"], s["prompt_id"], s["rubric_id"],
+    run2 = start_run(client, s["pid"], s["prompt_id"], s["rubric_id"], final_source='demo',
                      dev_ids=s["item_ids"][:6], max_candidates=0)
     assert run2["state"] == "completed", run2.get("error")
     lk = client.post(f"/workflow-api/v1/runs/{run2['id']}/lock", json={"candidate_id": "baseline"})
@@ -56,7 +56,7 @@ def test_tc063_different_candidate_rejected_with_binding_info(client):
 
 def test_tc075_layered_decision_fields_present_and_consistent(client):
     """TC075/R12：报告四层分开——证据状态/质量结论/门槛/采用资格+原因码。"""
-    s = setup_project_with_data(client)
+    s = setup_project_with_data(client, demo=True)
     run, target = _complete_run_with_kept(client, s)
     rep = _accept(client, run["id"]).json()
     for field in ("evidence_status", "quality_decision", "gates", "eligibility", "reason_codes",
@@ -88,7 +88,7 @@ def test_tc075_layered_decision_fields_present_and_consistent(client):
 
 def test_tc076_use_package_no_secrets_with_scope_note(client):
     """TC076/R13：使用包含文本+变量+哈希+适用范围说明；不含密钥/封存原文/评价专用资料。"""
-    s = setup_project_with_data(client)
+    s = setup_project_with_data(client, demo=True)
     run, target = _complete_run_with_kept(client, s)
     rep = _accept(client, run["id"]).json()
     r = client.get(f"/workflow-api/v1/reports/{rep['id']}/package")

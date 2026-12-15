@@ -12,10 +12,10 @@ POLICY = {'min_positive_groups':1, 'min_negative_groups':1, 'min_recall_lower':.
           'max_false_positive_upper':.1, 'max_unknown_rate':.1, 'confidence':.95, 'simultaneous':False}
 
 
-def setup_gold(client):
+def setup_gold(client, *, human=False):
     data = setup_project_with_data(client)
     run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'],
-                    dev_ids=data['item_ids'][:2], max_candidates=0)
+                    dev_ids=data['item_ids'][:2], max_candidates=0, final_source='human' if human else None)
     outputs = get_db().query('SELECT id FROM outputs WHERE run_id=? ORDER BY rowid', (run['id'],))
     return data, run, [r['id'] for r in outputs]
 
@@ -155,12 +155,20 @@ def test_severity_gold_arbitration_appends_a_new_leaf_and_supersedes_old_evidenc
 
 
 def test_consumed_exam_gold_uses_original_frozen_task_instead_of_scrubbed_table(client):
-    data, run, _ = setup_gold(client)
+    data, run, _ = setup_gold(client, human=True)
     assert client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id':'baseline'}).status_code == 200
     response = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
     assert response.status_code == 202
     row = get_db().one("SELECT o.id,i.runtime_input_json FROM outputs o JOIN dataset_items i ON i.id=o.item_id WHERE o.run_id=? AND i.split='sealed_test'", (run['id'],))
     assert row['runtime_input_json'] == '{}'
+    assert response.json()['state'] == 'waiting_human'
+    from .test_human_acceptance import submit as rate
+    review = client.get(f"/workflow-api/v1/runs/{run['id']}/acceptance-review").json()
+    for pair in review['pairs']:
+        for side in ('A', 'B'):
+            assert rate(client, run, review, pair, side).status_code == 200
+    report = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")
+    assert report.json()['evidence_grade'] == 'demo'
     ctx = context(client,data,row['id'])
     assert ctx['task']['input']['question']
     assert ctx['task']['reference']['expert_answer']

@@ -12,29 +12,44 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
+
+from prompt_core.transport import dispatch_outcome
+
+
+def _request_id(headers):
+    # No raw payloads, headers or credentials in transport metadata.
+    value = headers.get("x-request-id", "") if headers else ""
+    return value if re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value or "") else ""
 
 
 class ProviderError(Exception):
     def __init__(self, code: str, message: str, retryable: bool = False,
-                 http_status: int | None = None, retry_after: float | None = None):
+                 http_status: int | None = None, retry_after: float | None = None,
+                 *, cause=None, provider_request_id=""):
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
         self.http_status = http_status
         self.retry_after = retry_after
+        self.outcome = dispatch_outcome(code=code, http_status=http_status, error=cause)
+        self.provider_request_id = provider_request_id
 
 
 class CallResult:
-    def __init__(self, text: str, finish: str, usage: dict, raw: dict | None = None):
+    def __init__(self, text: str, finish: str, usage: dict, raw: dict | None = None,
+                 *, provider_request_id=""):
         self.text = text
         self.finish = finish          # stop / length(截断) / error
         self.usage = usage            # {"in": int, "out": int}
         self.raw = raw or {}
+        self.provider_request_id = provider_request_id
 
 
 def _fingerprint_seed(*parts: str) -> int:
@@ -275,46 +290,61 @@ class OpenAICompatProvider:
         bad = [k for k in payload if k in unsupported]
         if bad:
             raise ProviderError("PARAM_UNSUPPORTED",
-                                f"连接 {self.base_url} 不支持参数：{', '.join(bad)}，请修正模型配置")
-        req = urllib.request.Request(
-            self.base_url + "/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.api_key}"},
-            method="POST")
+                                f"当前连接不支持参数：{', '.join(bad)}，请修正模型配置")
+        try:
+            endpoint = urlsplit(self.base_url)
+            if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.port == 0:
+                raise ValueError("invalid endpoint")
+            if any(c in self.api_key for c in ("\r", "\n")):
+                raise ValueError("invalid authorization header")
+            self.api_key.encode("latin1")
+            req = urllib.request.Request(
+                self.base_url + "/chat/completions",
+                data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {self.api_key}"},
+                method="POST")
+        except (TypeError, ValueError) as exc:
+            raise ProviderError("REQUEST_INVALID", "请求参数或接口地址无效，尚未发送。") from exc
+
+        trace = ""
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
+                trace = _request_id(getattr(resp, "headers", None))
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            retry_after = e.headers.get("Retry-After") if e.headers else None
-            ra = float(retry_after) if retry_after and retry_after.replace(".", "").isdigit() else None
-            if e.code == 429:
-                raise ProviderError("RATE_LIMITED", "供应商返回429限流，将按Retry-After退避重试",
-                                    retryable=True, http_status=429, retry_after=ra)
-            if e.code in (401, 403):
-                raise ProviderError("AUTH_FAILED", "供应商返回401/403：请检查API密钥与权限",
-                                    http_status=e.code)
-            raise ProviderError("PROVIDER_HTTP", f"供应商HTTP错误 {e.code}", retryable=e.code >= 500,
-                                http_status=e.code)
-        except urllib.error.URLError as e:
-            raise ProviderError("NETWORK", f"网络错误：{e.reason}", retryable=True)
-        except (TimeoutError, OSError) as e:
-            raise ProviderError("NETWORK", "请求结果不明：连接中断或超时", retryable=True) from e
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise ProviderError("INVALID_RESPONSE", "响应不是有效JSON，调用结果与用量需核对") from e
+            with e:
+                trace = _request_id(e.headers)
+                if e.code == 429:
+                    raise ProviderError("RATE_LIMITED", "供应商返回429限流，未自动重试。",
+                                        http_status=429, provider_request_id=trace) from e
+                if e.code in (401, 403):
+                    raise ProviderError("AUTH_FAILED", "供应商返回401/403：请检查API密钥与权限",
+                                        http_status=e.code, provider_request_id=trace) from e
+                raise ProviderError("PROVIDER_HTTP", f"供应商HTTP错误 {e.code}", http_status=e.code,
+                                    provider_request_id=trace) from e
+        except (OSError, http.client.HTTPException) as e:
+            message = ("连接未建立，请检查接口地址和网络。" if dispatch_outcome(error=e) == "not_sent"
+                       else "请求结果不明：连接中断或超时，请先核对供应商记录。")
+            raise ProviderError("NETWORK", message, cause=e, provider_request_id=trace) from e
+        except (ValueError, RecursionError) as e:
+            raise ProviderError("INVALID_RESPONSE", "响应不是有效JSON，调用结果与用量需核对",
+                                provider_request_id=trace) from e
         if (not isinstance(data, dict) or not isinstance(data.get("choices"), list)
                 or not data["choices"] or not isinstance(data["choices"][0], dict)):
-            raise ProviderError("INVALID_RESPONSE", "响应缺少有效choices，调用结果与用量需核对")
+            raise ProviderError("INVALID_RESPONSE", "响应缺少有效choices，调用结果与用量需核对",
+                                provider_request_id=trace)
         choice = data["choices"][0]
         msg = choice.get("message")
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
-            raise ProviderError("INVALID_RESPONSE", "响应缺少文本输出，调用结果与用量需核对")
+            raise ProviderError("INVALID_RESPONSE", "响应缺少文本输出，调用结果与用量需核对",
+                                provider_request_id=trace)
         usage = data.get("usage")
         if not isinstance(usage, dict):
             usage = {}
         return CallResult(msg["content"], choice.get("finish_reason") or "unknown",
                           {"in": usage.get("prompt_tokens"),
-                           "out": usage.get("completion_tokens")}, raw=data)
+                           "out": usage.get("completion_tokens")}, raw=data, provider_request_id=trace)
 
 
 def get_provider(connection: dict):

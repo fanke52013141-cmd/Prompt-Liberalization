@@ -28,7 +28,7 @@ def with_tolerance(data, limit):
     return content_protocol(schema)
 
 
-@pytest.mark.parametrize('limit,expected', [(0,'regression'),(.1,'verified_improvement')])
+@pytest.mark.parametrize('limit,expected', [(0,'regression'),(.1,'trial_improvement')])
 def test_actual_exam_uses_declared_tradeoff_before_adoption(client,monkeypatch,limit,expected):
     data,_=prepare(client,monkeypatch)
     with_tolerance(data,limit)
@@ -60,7 +60,10 @@ def test_actual_exam_uses_declared_tradeoff_before_adoption(client,monkeypatch,l
     assert report['gates']['普通质量回退门槛']['result']==('通过' if limit else '未通过')
     response=client.post(f"/workflow-api/v1/projects/{data['pid']}/releases",json={
         'prompt_version_id':candidate['prompt_version_id'],'report_ref':report['id'],'mode':'active'})
-    assert response.status_code==(201 if limit else 422),response.text
+    # Passing an ordinary risk tolerance never upgrades mock evidence.
+    assert report['formal_eligible'] is False
+    assert response.status_code==422,response.text
+    assert response.json()['code']=='REPORT_NOT_VERIFIED'
 
 
 def test_search_retention_uses_fixed_denominator_and_never_tolerates_severe_error():

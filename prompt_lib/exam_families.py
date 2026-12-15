@@ -1,4 +1,6 @@
 """Persistent conservative task families and irreversible exam-budget slots."""
+import math
+
 from .core import now_iso, BizError, canonical_hash, new_id
 
 
@@ -68,6 +70,17 @@ def allocate(conn, pid, job_id):
     return family,index
 
 
+def _next_sequence(conn, family):
+    """Read-only planning estimate using the allocation ceiling, not report count."""
+    from prompt_core.statistics import exact_mcnemar
+    index = ceiling(conn, family) + 1
+    alpha = math.ldexp(0.05, -index)
+    minimum = 1 if alpha > 0 else None
+    while minimum is not None and exact_mcnemar(minimum, 0) >= alpha:
+        minimum += 1
+    return {'family_index': index, 'alpha_threshold': alpha, 'min_all_wins': minimum}
+
+
 def view(db,pid):
     row=db.one('SELECT family_id FROM exam_family_members WHERE project_id=?',(pid,))
     if not row:
@@ -75,6 +88,7 @@ def view(db,pid):
     family=root(db._conn,row[0]);all_members=members(db._conn,family)
     slots=[dict(row) for row in db.query('SELECT family_id,slot_index FROM exam_family_slots') if row['family_id'] in all_members]
     return {'family_id':family,'projects':[row[0] for row in db.query('SELECT project_id,family_id FROM exam_family_members') if row[1] in all_members],
+            'next_sequence':_next_sequence(db._conn,family),
             'spent_attempts':len(slots),'context_hash':canonical_hash({'family':family,'members':sorted(all_members),'slots':slots}),
             'note':'同一业务的不同字段结构可手动关联；关联不可拆分，不追溯改变旧报告的统计保证。'}
 

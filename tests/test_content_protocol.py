@@ -15,7 +15,7 @@ from prompt_lib.providers import MockProvider, CallResult
 
 
 def prepare(client, monkeypatch):
-    data = setup_project_with_data(client)
+    data = setup_project_with_data(client, demo=True)
     service = RubricService()
     rubric = service.create_draft(data['pid'])
     schema = rubric['schema']
@@ -82,7 +82,7 @@ def test_real_run_and_gepa_signal_follow_critical_threshold_not_dimension_mean(c
 
 def test_protocol_controls_final_policy_and_remains_bound(client, monkeypatch):
     data, _ = prepare(client, monkeypatch)
-    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'],
+    run = start_run(client, data['pid'], data['prompt_id'], data['rubric_id'], final_source='demo',
                     dev_ids=data['item_ids'][:1], max_candidates=0)
     client.post(f"/workflow-api/v1/runs/{run['id']}/lock", json={'candidate_id': 'baseline'})
     report = accept_fixture_batch(client, f"/workflow-api/v1/runs/{run['id']}/accept")

@@ -24,7 +24,7 @@ def _poll_run(client, rid, states, timeout=30):
     raise TimeoutError(f"run {rid} not in {states}: {run and run['state']}")
 
 
-def _start_raw_run(client, pid, prompt_id, rubric_id, dev_ids, optimization=None):
+def _start_raw_run(client, pid, prompt_id, rubric_id, dev_ids, optimization=None, *, demo=False):
     mans = client.get(f"{API}/projects/{pid}/manifests").json()["manifests"]
     draft = {
         "mode": "explore", "prompt": {"baseline_id": prompt_id},
@@ -39,6 +39,8 @@ def _start_raw_run(client, pid, prompt_id, rubric_id, dev_ids, optimization=None
         "budget": {"mode": "token", "total_limit": 10_000_000, "search_limit": 8_000_000,
                    "acceptance_limit": 1_000_000},
     }
+    if demo:
+        draft["acceptance"] = {"evaluation_source": "demo"}
     r = client.post(f"{API}/projects/{pid}/runs", json=draft)
     assert r.status_code == 202, r.text
     return _poll_run(client, r.json()["id"],
@@ -364,7 +366,7 @@ def test_progress_endpoint_six_steps_preserves_legacy_readability(client):
 
 
 def test_acceptance_reports_problem_stats_and_evidence_scope(client):
-    s = setup_project_with_data(client)
+    s = setup_project_with_data(client, demo=True)
     pid = s["pid"]
     # 给封存案例登记专家问题：验收时应输出问题项统计
     sealed_id = s["item_ids"][10]
@@ -372,7 +374,7 @@ def test_acceptance_reports_problem_stats_and_evidence_scope(client):
         "item_id": sealed_id, "problem": "错误归因", "severity": "severe",
         "status": "confirmed_error"})
     run = _start_raw_run(client, pid, s["prompt_id"], s["rubric_id"], s["item_ids"][:4],
-                         optimization={"max_rounds": 1, "dev_sample_size": 4, "min_delta": 0.02})
+                         demo=True, optimization={"max_rounds": 1, "dev_sample_size": 4, "min_delta": 0.02})
     assert run["state"] == "completed"
     target = max(run["candidates"], key=lambda c: c["score"])["candidate_id"]
     client.post(f"{API}/runs/{run['id']}/lock", json={"candidate_id": target})
@@ -390,9 +392,9 @@ def test_acceptance_reports_problem_stats_and_evidence_scope(client):
 
 def test_acceptance_without_registered_problems_notes_scope(client):
     """封存案例无登记问题：明确说明按通用质量标准评价，不强行套用原问题解决率。"""
-    s = setup_project_with_data(client)
+    s = setup_project_with_data(client, demo=True)
     run = _start_raw_run(client, s["pid"], s["prompt_id"], s["rubric_id"], s["item_ids"][:4],
-                         optimization={"max_rounds": 0, "dev_sample_size": 4})
+                         demo=True, optimization={"max_rounds": 0, "dev_sample_size": 4})
     assert run["state"] == "completed"
     client.post(f"{API}/runs/{run['id']}/lock", json={"candidate_id": "baseline"})
     rep = accept_fixture_batch(client, f"{API}/runs/{run['id']}/accept").json()
@@ -486,8 +488,8 @@ def test_custom_project_rubric_draft_generic_and_contract_dims(client):
 def test_run_budget_state_matches_ledger_after_run(client):
     """运行结束（含独立验收）后：runs.budget_state_json 的分阶段用量
     必须等于账本同一阶段 ok 尝试的实际用量之和（评价调用不得自行记账覆盖）。"""
-    s = setup_project_with_data(client)
-    run = start_run(client, s["pid"], s["prompt_id"], s["rubric_id"],
+    s = setup_project_with_data(client, demo=True)
+    run = start_run(client, s["pid"], s["prompt_id"], s["rubric_id"], final_source='demo',
                     dev_ids=s["item_ids"][:3], max_candidates=1)
     assert run["state"] == "completed"
     target = "baseline" if run["stop_reason"] == "no_improvement" \

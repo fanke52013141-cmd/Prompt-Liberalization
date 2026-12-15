@@ -23,6 +23,7 @@ var RUN_STATE_LABEL = {
   comparing: "等你逐份盲评比较",
   done: "已完成",
   paused_cap: "到了上限，已暂停",
+  paused_unknown: "结果待核对，已暂停",
   stopping: "正在停止…",
   stopped: "已停止",
   failed: "出错了"
@@ -54,6 +55,11 @@ async function api(path, opts) {
   var data = null;
   try { data = await res.json(); } catch (e) { /* 忽略 */ }
   if (!res.ok || (data && data.ok === false)) {
+    if (res.status === 409 && data && data.retry_of && opts.body && !opts.body.retry_of) {
+      if (!window.confirm(data.message)) throw new Error("已取消，未重新发送。");
+      var authorized = Object.assign({}, opts.body, { retry_of: data.retry_of, confirmed_possible_duplicate: true });
+      return api(path, Object.assign({}, opts, { body: authorized }));
+    }
     throw new Error((data && data.message) || ("请求失败（" + res.status + "）"));
   }
   return data;
@@ -77,9 +83,11 @@ function once(key, fn) {
   try {
     p = fn();
   } catch (e) { done(); throw e; }
-  if (p && typeof p.finally === "function") { p["finally"](done); }
-  else if (p && typeof p.then === "function") { p.then(done, done); }
-  else { done(); }
+  if (p && typeof p.then === "function") return p.then(function (value) {
+    done();
+    return value;
+  }, function (e) { done(); toast(e.message); });
+  done();
   return p;
 }
 
@@ -123,7 +131,7 @@ async function route() {
     if (seg[0] === "new") return await viewNew();
     if (seg[0] === "prompt" && seg[1]) return await viewPrompt(parseInt(seg[1], 10));
     if (seg[0] === "run" && seg[1]) return await viewRun(parseInt(seg[1], 10));
-    if (seg[0] === "use") return await viewUse();
+    if (seg[0] === "use") return await viewUse(seg[1]);
     if (seg[0] === "exams") return await viewExams();
     if (seg[0] === "ledger") return await viewLedger();
     if (seg[0] === "settings") return await viewSettings();
@@ -134,6 +142,11 @@ async function route() {
   }
 }
 window.addEventListener("hashchange", route);
+// A previous page's receipt should not cover or describe the newly selected task.
+document.getElementById("nav").addEventListener("click", function () {
+  clearTimeout(toastTimer);
+  document.getElementById("toast").classList.add("hidden");
+});
 
 /* ---------- 首页 ---------- */
 
@@ -156,7 +169,7 @@ async function viewHome() {
     var p = data.prompts[i];
     var tags = "";
     if (p.official_v != null) tags += '<span class="badge official">使用中 v' + p.official_v + "（未独立验证）</span>";
-    if (p.trial_v != null) tags += '<span class="badge trial">试用 v' + p.trial_v + "（未考试）</span>";
+    if (p.trial_v != null) tags += '<span class="badge trial">试用 v' + p.trial_v + "（未独立验证）</span>";
     if (!tags) tags = '<span class="badge gray">还没有正式版或试用版</span>';
     var todo = "";
     if (p.pending_runs && p.pending_runs.length) {
@@ -169,7 +182,7 @@ async function viewHome() {
       '<div class="meta">例子 ' + p.cases + " 条 · 日常用过 " + p.usage + " 次</div>" +
       (todo ? '<div class="meta" style="color:var(--warn)">' + esc(todo) + "</div>" : "") +
       '<div class="btn-row"><a class="btn" href="#/prompt/' + p.id + '">打开</a>' +
-      '<a class="btn" href="#/use">用一用</a></div></div>';
+      '<a class="btn" href="#/use/' + p.id + '">用一用</a></div></div>';
   }
   $app.innerHTML = html;
 }
@@ -202,7 +215,7 @@ async function viewNew() {
   var state = await api("/api/state");
   $app.innerHTML =
     "<h1>新建优化</h1>" +
-    '<p class="sub">四步：贴提示词 → 贴几个真实例子 → 指出问题 → 比一比。全程只花几毛到几块钱（上限在设置里）。</p>' +
+    '<p class="sub">四步：贴提示词 → 贴几个真实例子 → 指出问题 → 比一比。实际费用取决于模型和用量，可在设置中调整上限。</p>' +
     (state.configured ? "" :
       '<div class="banner warn">还没配置 AI 接口，这份表单填完也跑不起来。建议先去 <a href="#/settings">设置</a> 填好接口地址、密钥和模型名。</div>') +
     '<div class="card">' +
@@ -261,6 +274,8 @@ function progressBar(done, total) {
 
 async function viewRun(runId) {
   var data = await api("/api/runs/" + runId);
+  if (location.hash !== "#/run/" + runId) return;
+  stopPoll();
   renderRun(runId, data);
 }
 
@@ -281,19 +296,29 @@ function renderRun(runId, data) {
       "，预计约 " + est + " 次调用，上限是 " +
       (run.cap_type === "money" ? ("约 " + run.cap_value + " 元") : (run.cap_value + " 次")) +
       "，到上限会自动停。</p>" +
+      (run.kind === "explore" ? '<p class="hint">如继续改写并对比，完整一轮预计 ' + (n * 2 + 1) + " 次（不含重试）。</p>" : "") +
       '<div class="btn-row"><button class="btn primary big" onclick="startBase(' + runId + ')">' +
       (run.kind === "validate" ? "开始考试" : "开始生成") + "</button></div></div>";
-  } else if (st === "generating_base" || st === "generating_candidate") {
-    var done = st === "generating_base" ? data.base_done : (data.cand_done || 0);
-    body = '<div class="card">' + progressBar(done, data.cases_total) +
+  } else if (st === "generating_base" || st === "generating_candidate" || st === "stopping") {
+    var showingBase = st === "generating_base" || (st === "stopping" && data.base_done < data.cases_total);
+    var done = showingBase ? data.base_done : (data.cand_done || 0);
+    body = '<div class="card"><div id="run-progress">' + progressBar(done, data.cases_total) + "</div>" +
       '<p class="muted small">关掉这个页面没关系，后台会继续；回来刷新就能看到。</p>' +
-      '<div class="btn-row"><button class="btn" onclick="stopRun(' + runId + ')">停止新的调用</button>' +
+      '<div class="btn-row"><button class="btn" ' + (st === "stopping" ? "disabled " : "") +
+      'onclick="stopRun(' + runId + ')">停止新的调用</button>' +
       '<span class="muted small">已发出的调用会照常计费结算。</span></div></div>';
-    pollTimer = setInterval(async function () {
+    var polling = false;
+    var timer = pollTimer = setInterval(async function () {
+      if (polling) return;
+      polling = true;
       try {
         var d2 = await api("/api/runs/" + runId);
-        if (d2.run.state !== st) { stopPoll(); renderRun(runId, d2); }
+        if (timer !== pollTimer || location.hash !== "#/run/" + runId) return;
+        if (d2.run.state !== st) { stopPoll(); renderRun(runId, d2); return; }
+        var count = showingBase ? d2.base_done : (d2.cand_done || 0);
+        document.getElementById("run-progress").innerHTML = progressBar(count, d2.cases_total);
       } catch (e) { /* 下轮再试 */ }
+      finally { polling = false; }
     }, 2000);
   } else if (st === "rating_base" && run.kind === "explore") {
     pollTimer = null;
@@ -304,17 +329,25 @@ function renderRun(runId, data) {
     return renderCompare(runId);
   } else if (st === "done") {
     return renderVerdict(runId);
+  } else if (st === "paused_unknown") {
+    var side = run.paused_version === run.candidate_version_id ? "candidate" : "base";
+    body = '<div class="card"><p>' + esc(run.error) + "</p>" +
+      '<p class="muted small">跳过后，这条结果仍记为未知，不会重发。剩余样本将继续调用模型，可能产生新费用。</p>' +
+      '<div class="btn-row"><a class="btn" href="#/ledger">查看调用记录</a>' +
+      '<button class="btn" onclick="skipUnknown(' + runId + ', ' + run.paused_output + ', &quot;' + side +
+      '&quot;)">跳过这条，继续剩余样本</button></div></div>';
   } else if (st === "paused_cap" || st === "failed" || st === "stopped") {
     var capBtn = st === "paused_cap"
-      ? '<button class="btn primary" onclick="raiseCapAndResume(' + runId + ')">提高上限并继续</button>'
+      ? '<button class="btn primary" onclick="raiseCapAndResume(' + runId + ',' + Number(run.cap_value) +
+        ',' + (run.cap_type === "requests") + ')">提高上限并继续</button>'
       : "";
     var retryLabel = st === "failed" ? "重试" : "继续（上限没变）";
-    var goSettings = st === "failed"
-      ? '<a class="btn" href="#/settings">去设置检查接口</a>'
-      : '<a class="btn" href="#/settings">去设置调整上限</a>';
+    var goSettings = st === "failed" ? '<a class="btn" href="#/settings">去设置检查接口</a>' :
+      st === "paused_cap" && run.cap_type === "money" ? '<a class="btn" href="#/settings">去设置核对单价</a>' : "";
     body = '<div class="card"><p>' + esc(run.error || "已停止。") + "</p>" +
       '<div class="btn-row">' + capBtn +
-      '<button class="btn" onclick="resumeRun(' + runId + ')">' + retryLabel + "</button>" +
+      (st === "paused_cap" && run.cap_type === "requests" ? '<span class="hint">本轮上限单独设置。已完成的结果会保留。</span>' :
+        '<button class="btn" onclick="resumeRun(' + runId + ')">' + retryLabel + "</button>") +
       goSettings + "</div></div>";
   } else {
     body = '<div class="card"><p class="muted">' + (RUN_STATE_LABEL[st] || st) + "</p></div>";
@@ -322,6 +355,14 @@ function renderRun(runId, data) {
   $app.innerHTML = head + body;
 }
 
+window.skipUnknown = function (runId, outputId, side) {
+  return once("skip-unknown", async function () {
+    try {
+      await api("/api/runs/" + runId + "/step/" + side, { body: { skip_unknown: outputId } });
+      viewRun(runId);
+    } catch (e) { toast(e.message); }
+  });
+};
 window.startBase = function (runId) {
   return once("sbase", async function () {
   try {
@@ -334,15 +375,18 @@ window.stopRun = async function (runId) {
   try { var r = await api("/api/runs/" + runId + "/stop", { body: {} }); toast(r.message); }
   catch (e) { toast(e.message); }
 };
-window.raiseCapAndResume = async function (runId) {
-  var v = window.prompt("把这轮优化的上限提高到多少？（当前上到顶已自动暂停）", "60");
-  if (v == null) return;
-  var n = parseFloat(v);
-  if (!n || n <= 0) { toast("要填一个大于 0 的数字。"); return; }
+window.raiseCapAndResume = async function (runId, cap, requests) {
   try {
-    var r = await api("/api/runs/" + runId + "/cap", { body: { cap_value: n } });
-    toast(r.message);
-    resumeRun(runId);
+    var v = window.prompt("本轮上限为 " + cap + (requests ? " 次" : " 元") +
+      "。输入新上限，确认后将继续调用，可能产生费用。");
+    if (v == null) return;
+    var n = Number(v);
+    if (!Number.isFinite(n) || n <= cap || (requests && !Number.isInteger(n))) {
+      toast("请填写比当前上限更大的" + (requests ? "整数次数。" : "金额。")); return;
+    }
+    await api("/api/runs/" + runId + "/cap", { body: { cap_value: n } });
+    toast("本轮上限已调整，正在继续。");
+    await resumeRun(runId);
   } catch (e) { toast(e.message); }
 };
 window.resumeRun = async function (runId) {
@@ -354,9 +398,10 @@ window.resumeRun = async function (runId) {
       await api("/api/runs/" + runId + "/step/base", { body: {} });
     } else if (run.candidate_version_id && (d.cand_done == null || d.cand_done < d.cases_total)) {
       await api("/api/runs/" + runId + "/step/candidate", { body: {} });
-    } else if (run.state === "paused_cap" && run.kind === "explore" && !run.candidate_version_id) {
-      toast("原版已生成完。等一下，页面会带你去评价和改写。");
-      return;
+    } else {
+      // The last result can settle just before stop or restart. Finish the stage without re-sending.
+      await api("/api/runs/" + runId + "/step/" + (run.candidate_version_id ? "candidate" : "base"),
+        { body: {} });
     }
     viewRun(runId);
   } catch (e) { toast(e.message); }
@@ -445,12 +490,14 @@ window.doImprove = async function (runId) {
   if (!problem) { toast("先写一两句你最想解决的问题。"); return; }
   $app.innerHTML = '<div class="card"><p>正在生成改进版…（约十几秒）</p></div>';
   try {
-    var r = await api("/api/runs/" + runId + "/improve", { body: { problem_summary: problem } });
-    window._cand = r;
-    renderCandidate(runId);
+    await api("/api/runs/" + runId + "/improve", { body: { problem_summary: problem } });
+    if (location.hash === "#/run/" + runId) renderCandidate(runId);
   } catch (e) {
+    if (location.hash !== "#/run/" + runId) return;
     toast(e.message);
-    renderImprove(runId);
+    await renderImprove(runId);
+    var field = document.getElementById("imp-problem");
+    if (field) field.value = problem;
   }
 };
 
@@ -460,7 +507,7 @@ async function renderCandidate(runId) {
   var d = await api("/api/runs/" + runId);
   var run = d.run;
   var v = await api("/api/prompts/" + run.prompt_id + "/versions/" + run.candidate_version_id);
-  var note = v.version.note || (window._cand && window._cand.change_note) || "";
+  var note = v.version.note || "";
   $app.innerHTML = "<h1>新版本出来了，先过目</h1>" +
     '<p class="sub">下面是 AI 改出的新提示词。<b>你可以直接改它</b>，改完再比。蓝框里是它说改了什么，不一定是全部改动，以你看到的为准。</p>' +
     (note ? '<div class="prompt-box" style="margin-bottom:12px">' + esc(note) + "</div>" : "") +
@@ -510,7 +557,7 @@ function drawPair() {
   }
   var p = c.pairs[c.idx];
   var html = "<h1>比一比：第 " + (c.idx + 1) + " / " + c.pairs.length + " 份</h1>" +
-    '<p class="sub">左右两份输出，一份来自原版、一份来自新版，顺序已打乱。分别判断能不能用，再说哪份好。两边都评完才揭晓。</p>' +
+    '<p class="sub">甲、乙两份输出，一份来自原版、一份来自新版，顺序已打乱。分别判断能不能用，再说哪份好。提交后才揭晓，不能改评。</p>' +
     '<div class="card"><details open><summary class="field-label">这轮的输入（点开/收起）</summary>' +
     '<div class="output-box" style="max-height:110px">' + esc(p.input) + "</div>" +
     (p.reference ? '<div class="field-label mt">参考材料：</div><div class="output-box" style="max-height:110px">' + esc(p.reference) + "</div>" : "") +
@@ -537,24 +584,45 @@ function paneHtml(title, side, content) {
 window.submitPair = async function () {
   var c = window._cmp;
   var p = c.pairs[c.idx];
+  if (!p || c.submitting || c.revealed) return;
   var ra = document.querySelector('.opt-row[data-side="a"] .opt.sel');
   var rb = document.querySelector('.opt-row[data-side="b"] .opt.sel');
   var pref = document.querySelector('.opt-row[data-role="pref"] .opt.sel');
   if (!ra || !rb || !pref) { toast("两边「能不能用」和「哪份更好」都要选（可以选「说不上来/说不清」）。"); return; }
-  var r = await api("/api/pairs/" + p.id, { body: {
-    rating_a: ra.getAttribute("data-v"), rating_b: rb.getAttribute("data-v"),
-    preference: pref.getAttribute("data-v") } });
-  var revealHtml = "";
-  if (r.revealed !== null && r.revealed !== undefined) {
-    revealHtml = '<div class="reveal">揭晓：甲是' + (r.revealed ? "新版" : "原版") +
-      "，乙是" + (r.revealed ? "原版" : "新版") + "。</div>";
+  // Keep the shown pair as the only submission target until the user explicitly advances.
+  var card = document.querySelector(".card.mt");
+  var controls = $app.querySelectorAll(".opt-row button, .card.mt button");
+  c.submitting = true;
+  controls.forEach(function (button) { button.disabled = true; });
+  try {
+    var r = await api("/api/pairs/" + p.id, { body: {
+      rating_a: ra.getAttribute("data-v"), rating_b: rb.getAttribute("data-v"),
+      preference: pref.getAttribute("data-v") } });
+    if (!card.isConnected || window._cmp !== c) return;
+    c.revealed = true;
+    var revealHtml = "";
+    if (r.revealed !== null && r.revealed !== undefined) {
+      revealHtml = '<div class="reveal">揭晓：甲是' + (r.revealed ? "新版" : "原版") +
+        "，乙是" + (r.revealed ? "原版" : "新版") + "。</div>";
+    }
+    card.insertAdjacentHTML("beforeend", revealHtml +
+      '<div class="btn-row"><button class="btn primary big" onclick="nextPair()">下一份</button></div>');
+    card.querySelector('button[onclick="nextPair()"]').focus();
+  } catch (e) {
+    controls.forEach(function (button) { button.disabled = false; });
+    if (card.isConnected) toast(e.message);
+  } finally {
+    c.submitting = false;
   }
-  var card = document.querySelector(".card.mt") || document.querySelector(".card");
-  card.insertAdjacentHTML("beforeend", revealHtml +
-    '<div class="btn-row"><button class="btn primary big" onclick="nextPair()">下一份</button></div>');
-  c.idx = c.idx + 1;
 };
-window.nextPair = function () { drawPair(); };
+window.nextPair = function () {
+  var c = window._cmp;
+  if (!c.revealed || c.submitting) return;
+  c.revealed = false;
+  c.idx++;
+  drawPair();
+  window.scrollTo(0, 0);
+};
 
 /* ----- 结论页 ----- */
 
@@ -597,7 +665,7 @@ async function renderVerdict(runId) {
 
   if (run.kind === "explore") {
     html += '<div class="card"><div class="btn-row">' +
-      '<button class="btn primary big" onclick="saveTrial(' + runId + ')">存为试用版（未考试）</button>' +
+      '<button class="btn primary big" onclick="saveTrial(' + runId + ')">存为试用版（未独立验证）</button>' +
       '<a class="btn" href="#/exams">了解「考个试」</a>' +
       '<a class="btn" href="#/prompt/' + run.prompt_id + '">回提示词页</a></div>' +
       '<div class="hint mt">可以先保存试用、收集实际使用反馈。当前轻量比较只供参考；正式验证需要固定标准、独立新材料和关键错误核验，不能只靠凑够例子数量。</div></div>';
@@ -645,6 +713,7 @@ window.adoptForce = function (runId, promptId, versionId) {
 
 async function viewPrompt(pid) {
   var d = await api("/api/prompts/" + pid);
+  if (location.hash !== "#/prompt/" + pid) return;
   var p = d.prompt;
   var vById = {};
   for (var i = 0; i < d.versions.length; i++) vById[d.versions[i].id] = d.versions[i];
@@ -653,7 +722,7 @@ async function viewPrompt(pid) {
     tags += '<span class="badge official">使用中 v' + vById[p.official_version_id].version_no + "（未独立验证）</span>";
   }
   if (p.trial_version_id && vById[p.trial_version_id]) {
-    tags += '<span class="badge trial">试用 v' + vById[p.trial_version_id].version_no + "（未考试）</span>";
+    tags += '<span class="badge trial">试用 v' + vById[p.trial_version_id].version_no + "（未独立验证）</span>";
   }
   var html = "<h1>" + esc(p.name) + tags + "</h1>";
 
@@ -703,7 +772,7 @@ async function viewPrompt(pid) {
     '<div class="card"><label class="field"><span>快速补充：把新例子贴进来，<b>每条例子之间空一行</b></span>' +
     '<textarea id="quick-cases" placeholder="例子一\n\n例子二"></textarea></label>' +
     '<div class="btn-row"><button class="btn" onclick="quickAddCases(' + pid + ')">存入例子池</button>' +
-    '<span class="muted small">在「用一用」里用过的输入，点了反馈后也会自动存进来。</span></div>';
+    '<span class="muted small">「用一用」反馈时可选入池。日常用过的输入可用于探索，不作新考题。</span></div>';
   if (d.cases.length) {
     html += '<details class="raw mt"><summary>查看已攒的全部例子</summary>';
     for (var ci2 = 0; ci2 < d.cases.length; ci2++) {
@@ -717,7 +786,7 @@ async function viewPrompt(pid) {
   html += "</div>";
 
   // 版本历史
-  html += "<h2>版本历史</h2><div class=\"card\"><table class=\"plain\"><tr><th>版本</th><th>标记</th><th>来源</th><th>时间</th><th>操作</th></tr>";
+  html += "<h2>版本历史</h2><div class=\"card\"><table class=\"plain\"><thead><tr><th>版本</th><th>标记</th><th>来源</th><th>时间</th><th>操作</th></tr></thead><tbody>";
   for (var vi2 = 0; vi2 < d.versions.length; vi2++) {
     var v = d.versions[vi2];
     var ops = '<a href="javascript:void(0)" onclick="viewVersion(' + v.id + "," + pid + ')">查看</a> ' +
@@ -730,8 +799,9 @@ async function viewPrompt(pid) {
       (ORIGIN_LABEL[v.origin] || esc(v.origin)) + "</td><td class=\"small muted\">" + esc(v.created_at) +
       "</td><td>" + ops + "</td></tr>";
   }
-  html += "</table><div class=\"hint mt\">正在使用与经过验证是两件事。轻量入口的使用版和试用版均未独立验证；历史版本和采用记录保留。</div></div>";
+  html += "</tbody></table><div class=\"hint mt\">正在使用与经过验证是两件事。轻量入口的使用版和试用版均未独立验证；历史版本和采用记录保留。</div></div>";
   $app.innerHTML = html;
+  labelTable();
 }
 window.viewVersion = async function (vid, pid) {
   var v = (await api("/api/prompts/" + pid + "/versions/" + vid)).version;
@@ -788,80 +858,159 @@ window.startExplore = function (pid) {
   } catch (e) { toast(e.message); }
   });
 };
-window.quickAddCases = async function (pid) {
-  var raw = document.getElementById("quick-cases").value.trim();
-  if (!raw) { toast("先贴例子。每条例子之间空一行。"); return; }
-  var parts = raw.split(/\n\s*\n/).map(function (s) { return s.trim(); }).filter(function (s) { return s; });
-  try {
-    var r = await api("/api/prompts/" + pid + "/cases", { body: { cases: parts.map(function (s) { return { input: s }; }) } });
-    toast(r.message);
-    viewPrompt(pid);
-  } catch (e) { toast(e.message); }
+window.quickAddCases = function (pid) {
+  return once("add-cases-" + pid, async function () {
+    // Exam cards coexist on one page. Refresh only the submitted card, never a sibling draft.
+    var exam = document.getElementById("exam-cases-" + pid);
+    var field = exam || document.getElementById("quick-cases");
+    if (!field) { toast("请在对应的提示词下补充例子。"); return; }
+    var raw = field.value.trim();
+    if (!raw) { toast("先贴例子。每条例子之间空一行。"); field.focus(); return; }
+    var parts = raw.split(/\n\s*\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+    var card = field.closest(".list-item, .card");
+    var buttons = card.querySelectorAll("button:not(:disabled)");
+    buttons.forEach(function (button) { button.disabled = true; });
+    field.readOnly = true;
+    var saved = false;
+    try {
+      var r = await api("/api/prompts/" + pid + "/cases", { body: {
+        cases: parts.map(function (s) { return { input: s }; }) } });
+      saved = true;
+      if (!field.isConnected) return;
+      field.value = "";
+      if (exam) {
+        var data = await api("/api/exams");
+        if (!field.isConnected) return;
+        var current = data.exams.find(function (item) { return item.prompt_id === pid; });
+        if (!current) { toast("例子已保存，版本有变化，请刷新页面。"); return; }
+        card.querySelector(".fresh-count").textContent = current.fresh_cases;
+        toast(r.message + "其中重复或已用材料不计入新考题。");
+      } else {
+        await viewPrompt(pid);
+        toast(r.message);
+      }
+    } catch (e) {
+      toast(saved ? "例子已保存，暂时无法刷新数量。请刷新查看，不必再提交。" : e.message);
+    } finally {
+      field.readOnly = false;
+      buttons.forEach(function (button) { button.disabled = false; });
+    }
+  });
 };
 
 /* ---------- 用一用 ---------- */
 
-async function viewUse() {
+function useLabel(item) {
+  return (item.version_no && !/^v\d+$/.test(item.version_label) ? "v" + item.version_no + " · " : "") +
+    item.version_label;
+}
+
+async function viewUse(requested) {
+  var hash = location.hash;
   var d = await api("/api/use/options");
+  if (hash !== location.hash) return;
   if (!d.options.length) {
     $app.innerHTML = "<h1>用一用</h1><div class=\"empty\"><div class=\"big\">还没有提示词</div>" +
       '先去 <a href="#/new">新建优化</a> 建一条。</div>';
     return;
   }
-  var first = d.options[0];
+  var selected = requested ? d.options.find(function (item) { return String(item.id) === requested; }) : d.options[0];
+  if (!selected) {
+    $app.innerHTML = '<div class="banner warn">找不到指定的提示词，请<a href="#/">重新选择</a>。</div>';
+    return;
+  }
   var html = "<h1>用一用</h1>" +
-    '<p class="sub">贴上今天的真实输入，用正在使用的版本出结果。用完点一下反馈，输入会自动存进例子池。</p>' +
-    '<div class="card"><label class="field"><span>用哪条提示词？</span><select id="use-prompt" onchange="viewUse()">';
+    '<p class="sub">先核对提示词和版本，再贴入材料。反馈时可选择存入例子池；日常用过的输入不作新考题。</p>' +
+    '<div class="card" id="use-card"><label class="field"><span>用哪条提示词？</span><select id="use-prompt">';
   for (var i = 0; i < d.options.length; i++) {
     var o = d.options[i];
-    html += '<option value="' + o.id + '"' + (o.id === first.id ? " selected" : "") + ">" +
+    html += '<option value="' + o.id + '"' + (o.id === selected.id ? " selected" : "") + ">" +
       esc(o.name) + "</option>";
   }
   html += '</select></label>' +
-    '<label class="field"><span>用哪个版本？</span><select id="use-ver" onchange="changeUseVer()">' +
-    '<option value="auto"' + (first.use_pref === "auto" ? " selected" : "") + '>自动（正式版优先）</option>' +
-    '<option value="official"' + (first.use_pref === "official" ? " selected" : "") + '>固定用正式版</option>' +
-    '<option value="trial"' + (first.use_pref === "trial" ? " selected" : "") + '>固定用试用版</option>' +
-    "</select>" +
-    '<div class="hint">当前用的是：<b>' + esc(first.version_label) + "</b></div></label>" +
-    '<label class="field"><span>今天的输入（原样贴进来）</span>' +
+    '<label class="field"><span>用哪个版本？</span><select id="use-ver">' +
+    '<option value="auto">自动（使用版优先）</option>' +
+    '<option value="official">固定用使用版</option>' +
+    '<option value="trial">固定用试用版</option>' +
+    '</select></label><div class="hint" id="use-label" aria-live="polite"></div>' +
+    '<label class="field mt"><span>今天的输入（原样贴进来）</span>' +
     '<textarea id="use-input" style="min-height:130px"></textarea></label>' +
-    '<div class="btn-row"><button class="btn primary big" onclick="doUse()">出结果（1 次调用）</button></div>' +
-    '<div id="use-result"></div></div>';
+    '<div class="btn-row"><button id="use-go" class="btn primary big" onclick="doUse()">出结果（1 次调用）</button></div>' +
+    '<div id="use-result" aria-live="polite"></div></div>';
   $app.innerHTML = html;
+  var card = document.getElementById("use-card");
+  var prompt = card.querySelector("#use-prompt"), version = card.querySelector("#use-ver");
+  var go = card.querySelector("#use-go"), label = card.querySelector("#use-label");
+  function apply(item) {
+    card.preview = item;
+    version.querySelector('[value="official"]').disabled = !item.official_version_id;
+    version.querySelector('[value="trial"]').disabled = !item.trial_version_id;
+    version.value = item.use_pref;
+    if (!version.selectedOptions.length || version.selectedOptions[0].disabled) version.value = "auto";
+    label.textContent = item.version_id ? "当前使用：" + useLabel(item) : "此提示词没有可用版本。";
+    go.disabled = !item.version_id;
+  }
+  apply(selected);
+  // Keep the user's textarea in place; only replace the current binding and any old result.
+  async function refresh(savePreference) {
+    var pid = Number(prompt.value);
+    var pref = version.value;
+    card.preview = null;
+    card.querySelector("#use-result").textContent = "";
+    prompt.disabled = version.disabled = go.disabled = true;
+    label.textContent = "正在核对版本…";
+    try {
+      if (savePreference) await api("/api/prompts/" + pid + "/use_pref", { body: { pref: pref } });
+      var options = (await api("/api/use/options")).options;
+      if (!card.isConnected) return;
+      var item = options.find(function (o) { return o.id === pid; });
+      if (!item) throw new Error("找不到这条提示词，请重新选择。");
+      if (savePreference && item.use_pref !== pref) throw new Error("版本选择已变化，请重新选择。");
+      apply(item);
+      history.replaceState(null, "", "#/use/" + pid);
+    } catch (e) {
+      label.textContent = e.message + " 尚未确认版本，未发送。请重新选择。";
+    } finally {
+      prompt.disabled = version.disabled = false;
+    }
+  }
+  prompt.onchange = function () { refresh(false); };
+  version.onchange = function () { refresh(true); };
 }
-window.changeUseVer = async function () {
-  var pid = parseInt(document.getElementById("use-prompt").value, 10);
-  var pref = document.getElementById("use-ver").value;
-  try {
-    await api("/api/prompts/" + pid + "/use_pref", { body: { pref: pref } });
-    toast("已保存。");
-    viewUse();
-  } catch (e) { toast(e.message); }
-};
+
 window.doUse = function () {
   return once("use", async function () {
-  var pid = parseInt(document.getElementById("use-prompt").value, 10);
-  var text = document.getElementById("use-input").value.trim();
-  if (!text) { toast("先把输入贴进来。"); return; }
-  var box = document.getElementById("use-result");
-  box.innerHTML = "<p class=\"muted\">正在生成…</p>";
-  try {
-    var r = await api("/api/use", { body: { prompt_id: pid, input: text } });
-    window._use = r;
-    box.innerHTML = '<div class="field-label mt">结果（' + esc(r.version_label) + " · " + esc(r.cost_note) + "）：</div>" +
-      '<div class="output-box">' + esc(r.output) + "</div>" +
-      '<div class="btn-row"><button class="btn" onclick="copyText(window._use.output)">复制结果</button></div>' +
-      '<div id="fb-block"><div class="field-label mt">这份结果你怎么用的？</div><div class="opt-row" data-role="fb">' +
-      '<button class="opt" onclick="pickFb(this)" data-v="as_is">直接用了</button>' +
-      '<button class="opt" onclick="pickFb(this)" data-v="edited">改了改</button>' +
-      '<button class="opt" onclick="pickFb(this)" data-v="bad">没用上</button></div>' +
-      '<div id="fb-extra"></div>' +
-      '<div class="btn-row"><button class="btn primary" onclick="submitFeedback()">提交反馈</button>' +
-      '<label class="small"><input type="checkbox" id="fb-pool" checked> 同时把这条输入存进例子池</label></div></div>';
-  } catch (e) {
-    box.innerHTML = '<div class="banner warn">' + esc(e.message) + "</div>";
-  }
+    var card = document.getElementById("use-card");
+    var item = card.preview;
+    var prompt = card.querySelector("#use-prompt"), version = card.querySelector("#use-ver");
+    var input = card.querySelector("#use-input"), go = card.querySelector("#use-go");
+    var text = input.value.trim();
+    if (!item || item.id !== Number(prompt.value) || go.disabled) { toast("请先核对版本。"); return; }
+    if (!text) { toast("先把输入贴进来。"); return; }
+    var box = card.querySelector("#use-result");
+    prompt.disabled = version.disabled = go.disabled = true;
+    box.innerHTML = '<p class="muted">正在生成…</p>';
+    try {
+      var r = await api("/api/use", { body: { prompt_id: item.id, input: text,
+        expected_version_id: item.version_id, expected_version_hash: item.version_hash } });
+      if (!box.isConnected) return;
+      box.innerHTML = '<div class="field-label mt">结果（' + esc(item.name) + " · " + esc(useLabel(r)) + " · " + esc(r.cost_note) + "）：</div>" +
+        '<div class="output-box">' + esc(r.output) + "</div>" +
+        '<div class="btn-row"><button id="copy-use" class="btn">复制结果</button></div>' +
+        '<div id="fb-block"><div class="field-label mt">这份结果你怎么用的？</div><div class="opt-row" data-role="fb">' +
+        '<button class="opt" onclick="pickFb(this)" data-v="as_is">直接用了</button>' +
+        '<button class="opt" onclick="pickFb(this)" data-v="edited">改了改</button>' +
+        '<button class="opt" onclick="pickFb(this)" data-v="bad">没用上</button></div>' +
+        '<div id="fb-extra"></div>' +
+        '<div class="btn-row"><button class="btn primary" id="submit-feedback">提交反馈</button>' +
+        '<label class="small"><input type="checkbox" id="fb-pool" checked> 同时把这条输入存进例子池</label></div></div>';
+      box.querySelector("#copy-use").onclick = function () { copyText(r.output); };
+      box.querySelector("#submit-feedback").onclick = function () { submitFeedback(r.use_id, text); };
+    } catch (e) {
+      box.innerHTML = '<div class="banner warn">' + esc(e.message) + "</div>";
+    } finally {
+      prompt.disabled = version.disabled = go.disabled = false;
+    }
   });
 };
 window.pickFb = function (btn) {
@@ -877,8 +1026,9 @@ window.pickFb = function (btn) {
     extra.innerHTML = "";
   }
 };
-window.submitFeedback = async function () {
-  var sel = document.querySelector('.opt-row[data-role="fb"] .opt.sel');
+window.submitFeedback = async function (useId, submittedText) {
+  var block = document.getElementById("fb-block");
+  var sel = block.querySelector('.opt-row[data-role="fb"] .opt.sel');
   if (!sel) { toast("先点一个反馈（直接用了/改了改/没用上）。"); return; }
   var v = sel.getAttribute("data-v");
   var edited = "";
@@ -887,24 +1037,28 @@ window.submitFeedback = async function () {
     if (!ta || !ta.value.trim()) { toast("选了「改了改」，把你改后的文本贴进来，方便下次对比。"); return; }
     edited = ta.value.trim();
   }
+  var pool = document.getElementById("fb-pool").checked;
+  var controls = block.querySelectorAll("button, input, textarea");
+  controls.forEach(function (button) { button.disabled = true; });
   try {
-    var r = await api("/api/use/" + window._use.use_id + "/feedback", { body: {
-      result: v, edited_text: edited || undefined,
-      add_to_pool: document.getElementById("fb-pool").checked } });
+    var r = await api("/api/use/" + useId + "/feedback", { body: {
+      result: v, edited_text: edited || undefined, add_to_pool: pool } });
+    if (!block.isConnected) return;
     var label = { as_is: "直接用了", edited: "改了改（改后文本已存档）", bad: "没用上" }[v];
-    var block = document.getElementById("fb-block");
-    block.innerHTML = '<div class="reveal mt">已记录：' + esc(label) + "。" +
-      (document.getElementById("fb-pool") && document.getElementById("fb-pool").checked
-        ? "这条输入已存进例子池，以后考个试可能会用到。" : "") + "</div>";
-    document.getElementById("use-input").value = "";
-    toast(r.message);
-  } catch (e) { toast(e.message); }
+    block.innerHTML = '<div class="reveal mt">已记录：' + esc(label) + "。" + esc(r.message) + "</div>";
+    var input = document.getElementById("use-input");
+    if (input.value.trim() === submittedText) input.value = "";
+  } catch (e) {
+    controls.forEach(function (button) { button.disabled = false; });
+    if (block.isConnected) toast(e.message);
+  }
 };
 
 /* ---------- 考个试 ---------- */
 
 async function viewExams() {
   var d = await api("/api/exams");
+  if (location.hash !== "#/exams") return;
   var html = "<h1>考个试</h1>" +
     '<p class="sub">用<b>未用于探索、使用反馈或比较的新来源</b>，匿名比较当前版和试用版。轻量入口尚未完成完整独立验证协议，本轮只供参考；需要验证采用请使用主版本。</p>';
   if (!d.exams.length) {
@@ -915,27 +1069,37 @@ async function viewExams() {
   }
   for (var i = 0; i < d.exams.length; i++) {
     var e = d.exams[i];
+    var sameVersion = e.official_version_id === e.trial_version_id;
     var lastNote = "";
     if (e.last_verdict) lastNote = " · 上次结论：" + e.last_verdict.headline;
     html += '<div class="list-item"><div class="title">' + esc(e.name) +
-      '<span class="badge trial">试用 v' + e.trial_v + "（未考试）</span>" +
+      '<span class="badge trial">试用 v' + e.trial_v + "（未独立验证）</span>" +
       (e.official_v != null ? '<span class="badge official">使用中 v' + e.official_v + "（未独立验证）</span>" : "") +
       "</div>" +
-      '<div class="meta">没考过的新例子：' + e.fresh_cases + " 份 · 考过 " + e.validated + " 次" + esc(lastNote) + "</div>" +
+      '<div class="meta" aria-live="polite">可用于考试的新例子：<span class="fresh-count">' + e.fresh_cases +
+      "</span> 份 · 考过 " + e.validated + " 次" + esc(lastNote) + "</div>" +
+      (sameVersion ? '<p class="hint">使用版与试用版相同。请先在<a href="#/prompt/' + e.prompt_id + '">版本历史</a>设置不同的试用版。</p>' : "") +
       '<label class="field mt"><span class="small muted">例子不够？快速补充（每条例子之间空一行，考完的例子不能重复用）</span>' +
       '<textarea id="exam-cases-' + e.prompt_id + '" style="min-height:70px"></textarea></label>' +
       '<div class="btn-row"><button class="btn" onclick="quickAddCases(' + e.prompt_id + ')">存入例子池</button>' +
-      '<button class="btn primary" onclick="startExam(' + e.prompt_id + "," + e.trial_version_id + "," + (e.official_version_id || "null") + "," + e.fresh_cases + ')">开始考试</button>' +
+      '<button class="btn primary" ' + (sameVersion ? "disabled " : "") + 'onclick="startExam(' + e.prompt_id +
+      "," + e.trial_version_id + "," + (e.official_version_id || "null") + ')">开始考试</button>' +
       (e.last_run_id ? '<a class="btn" href="#/run/' + e.last_run_id + '">看上次结果</a>' : "") +
       "</div></div>";
   }
   $app.innerHTML = html;
 }
-window.startExam = function (pid, trialVid, officialVid, freshCount) {
+window.startExam = function (pid, trialVid, officialVid) {
   return once("sexam", async function () {
   try {
-    if (freshCount < 5) { toast("可用的新来源不足 5 份，请先补充材料；这只是比较入口的下限，不代表足以证明改善。"); return; }
+    var field = document.getElementById("exam-cases-" + pid);
+    if (field && field.value.trim()) { toast("还有例子未存入，请先存入例子池或清空输入框。"); return; }
     var detail = await api("/api/prompts/" + pid);
+    if (location.hash !== "#/exams") return;
+    if (detail.prompt.trial_version_id !== trialVid || detail.prompt.official_version_id !== officialVid) {
+      toast("提示词版本已变化，请刷新后核对。未占用新例子。");
+      return;
+    }
     var ids = [];
     var trialIdNum = trialVid;
     // 基准：正式版；没有就用最新的非试用版本
@@ -945,12 +1109,13 @@ window.startExam = function (pid, trialVid, officialVid, freshCount) {
         if (detail.versions[i].id !== trialIdNum) { base = detail.versions[i].id; break; }
       }
     }
+    if (!base || base === trialIdNum) { toast("请先设置两个不同的版本。未占用新例子。"); return; }
     // Use server-owned eligibility, including exploration and copied content.
     for (var c = 0; c < detail.cases.length; c++) {
       var cs = detail.cases[c];
       if (cs.eligible_for_exam === true) ids.push(cs.id);
     }
-    if (ids.length < 5) { toast("没考过的新例子不足 5 份，先补充例子再考。"); return; }
+    if (ids.length < 5) { toast("可用的新来源不足 5 份，请先补充材料。5 份只是比较下限，不能证明改善。"); return; }
     var resp = await api("/api/runs", { body: { prompt_id: pid, kind: "validate",
       base_version_id: base, candidate_version_id: trialIdNum, case_ids: ids } });
     location.hash = "#/run/" + resp.run_id;
@@ -970,20 +1135,32 @@ async function viewLedger() {
     '<div class="k">估算总花费</div><div>' + (t.cost_est != null ? fmtCost(t.cost_est) : "未填单价，只记次数和 tokens") + "</div>" +
     '<div class="k">本月调用</div><div>' + d.month.requests + " 次" +
     (d.month.cost_est != null ? " · " + fmtCost(d.month.cost_est) : "") + "</div></div>" +
-    '<div class="hint mt">每次调模型都会记在这里，包括优化、考试、日常使用和测试连接。设置好单价就有金额估算。</div></div>';
-  html += '<div class="card"><table class="plain"><tr><th>时间</th><th>用途</th><th>输入</th><th>输出</th><th>估算</th><th>状态</th></tr>';
+    '<div class="hint mt">只汇总用量已知的成功调用。另有 ' + d.unconfirmed +
+    ' 次在途或待核对，费用不计入上述估算。请到供应商处核对，未知不表示免费。</div></div>';
+  html += '<div class="card"><table class="plain"><thead><tr><th>时间</th><th>用途</th><th>输入</th><th>输出</th><th>估算</th><th>状态</th></tr></thead><tbody>';
   if (!d.entries.length) {
     html += '<tr><td colspan="6" class="muted">还没有调用记录。</td></tr>';
   }
   for (var i = 0; i < d.entries.length; i++) {
     var e = d.entries[i];
+    var unknown = e.status === "sent_unknown" || e.status === "usage_unknown";
+    var state = e.status === "sent_unknown" ? "在途或结果未知" : e.status === "usage_unknown" ? "用量未知" : "失败";
     html += "<tr><td class=\"small muted\">" + esc(e.ts) + "</td><td>" + esc(e.purpose) + "</td><td>" +
-      e.prompt_tokens + "</td><td>" + e.completion_tokens + "</td><td>" +
+      (unknown ? "—" : e.prompt_tokens) + "</td><td>" + (unknown ? "—" : e.completion_tokens) + "</td><td>" +
       (e.est_cost != null ? fmtCost(e.est_cost) : "—") + "</td><td>" +
-      (e.status === "ok" ? "成功" : '<span style="color:var(--bad)">失败</span>') + "</td></tr>";
+      (e.status === "ok" ? "成功" : '<span style="color:var(--bad)">' + state + '</span>') + "</td></tr>";
   }
-  html += "</table></div>";
+  html += "</tbody></table></div>";
   $app.innerHTML = html;
+  labelTable();
+}
+
+function labelTable() {
+  var table = $app.querySelector("table.plain");
+  var headers = table.querySelectorAll("th");
+  table.querySelectorAll("tbody td:not([colspan])").forEach(function (cell) {
+    cell.setAttribute("data-label", headers[cell.cellIndex].textContent);
+  });
 }
 
 /* ---------- 设置 ---------- */
@@ -993,7 +1170,7 @@ async function viewSettings() {
   var s = d.settings;
   var moneyMode = s.cap_type === "money";
   $app.innerHTML = "<h1>设置</h1>" +
-    '<p class="sub">只需要配一次。所有信息都保存在你自己的电脑上（data/lab.db），不会发到别处。</p>' +
+    '<p class="sub">只需要配一次。设置保存在本机。测试连接和生成时，会向你配置的模型接口发送必要的请求内容。</p>' +
     '<div class="card"><h2 style="margin-top:0">AI 接口</h2>' +
     '<label class="field"><span>接口地址</span>' +
     '<input type="text" id="st-base" value="' + esc(s.api_base) + '" placeholder="例如：https://api.openai.com/v1（一般以 /v1 结尾）"></label>' +
@@ -1011,7 +1188,7 @@ async function viewSettings() {
     '<div id="cap-requests" style="' + (moneyMode ? "display:none" : "") + '">' +
     '<label class="field"><span>每轮优化最多调用几次？</span>' +
     '<input type="number" id="st-cap-r" value="' + esc(s.cap_value) + '" min="3" max="500">' +
-    '<div class="hint">默认 40 次。探索一轮 2—8 个例子通常用 3—9 次，足够了。</div></label></div>' +
+    '<div class="hint">默认 40 次。完整探索包含原版、改写和新版，2—8 个例子通常需 5—17 次。不含手动重试。</div></label></div>' +
     '<div id="cap-money" style="' + (moneyMode ? "" : "display:none") + '">' +
     '<label class="field"><span>每轮优化最多花多少钱（元）？</span>' +
     '<input type="number" id="st-cap-m" value="' + esc(s.cap_value) + '" min="0.5" step="0.5"></label></div>' +
@@ -1054,14 +1231,16 @@ window.saveSettings = async function () {
     toast("按金额上限需要先填单价（输入或输出至少填一个）；不知道单价就改回「按次数」。");
     return;
   }
+  var cap = document.getElementById(window._capType === "money" ? "st-cap-m" : "st-cap-r");
+  if (!cap.value || Number(cap.value) <= 0 || (window._capType !== "money" && !Number.isInteger(Number(cap.value)))) {
+    toast("上限须为正数，调用次数须为整数。"); cap.focus(); return;
+  }
   var body = {
     api_base: document.getElementById("st-base").value.trim(),
     api_key: keyVal || true,
     model: document.getElementById("st-model").value.trim(),
     cap_type: window._capType || "requests",
-    cap_value: window._capType === "money"
-      ? (document.getElementById("st-cap-m").value || "5")
-      : (document.getElementById("st-cap-r").value || "40"),
+    cap_value: cap.value,
     price_in: pi,
     price_out: po
   };

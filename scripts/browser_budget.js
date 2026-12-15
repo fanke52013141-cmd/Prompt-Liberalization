@@ -80,6 +80,7 @@ const {chromium} = require('playwright-core');
       assert.deepEqual(configured[1].model_config.calibration_policy,{min_groups:5,min_exact_rate:0.9,max_abstain_rate:0.05});
       assert.equal(configured[1].model_config.severity_calibration_policy.simultaneous,true);
       assert.equal(configured[1].model_config.severity_calibration_policy.min_negative_groups,20);
+      await page.locator('#sev-judge option').nth(1).waitFor({state:'attached'});
       await page.locator('#sev-judge').selectOption(task.judge_id);
       await page.locator('#jdg-build').fill('未提交的评分校准草稿');
       await page.locator('#sev-total-limit').fill('12345');
@@ -107,6 +108,7 @@ const {chromium} = require('playwright-core');
       await page.getByRole('button',{name:'绑定审计任务（不调用模型）',exact:true}).click();
       await page.locator('#toast').filter({hasText:'任务已绑定，尚未发送模型请求'}).waitFor();
       assert.equal((await (await page.request.get(`${base}/workflow-api/v1/judges/${task.judge_id}/severity-audits`)).json()).tasks.length,1);
+      await page.waitForFunction(() => document.querySelector('#sev-build')?.value === '');
       let card = page.locator(`#severity-${task.id}`);
       await card.getByRole('button', {name:'执行 / 继续',exact:true}).click();
       let pausedState;
@@ -119,6 +121,7 @@ const {chromium} = require('playwright-core');
       if(!await card.getByRole('button',{name:'增加预算',exact:true}).count()) await page.goto(`${base}/#/proj/${task.project_id}/judge`);
       card=page.locator(`#severity-${task.id}`);
       await card.getByRole('button', {name:'增加预算',exact:true}).waitFor();
+      await page.waitForFunction(aid => !severityAuditPolls.has(aid), task.id);
       await card.locator('[data-field="total_limit"]').fill('100000');
       await card.locator('[data-field="search_limit"]').fill('100000');
       await card.getByRole('button', {name:'增加预算',exact:true}).click();
@@ -207,14 +210,30 @@ const {chromium} = require('playwright-core');
       const result = JSON.parse(interruptedResponse);
       await page.goto(`${base}/#/proj/${pid}/run/${interruptedRun}`);
       await page.getByText('调用结果未知，等待核对', {exact: true}).waitFor();
-      await page.getByRole('button', {name: '继续已保存的运行', exact: true}).click();
-      let current;
-      for (let attempt = 0; attempt < 100; attempt++) {
-        current = await (await page.request.get(`${base}/workflow-api/v1/runs/${interruptedRun}`)).json();
-        if (current.state === 'paused_interrupted') break;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
+      // Unknown sends cannot be resumed blindly. Exercise the real denial
+      // path without enabling a control the user cannot click.
+      const resumeButton = page.getByRole('button', {name: '继续已保存的运行', exact: true});
+      assert.ok(await resumeButton.isDisabled());
+      let current = await (await page.request.get(`${base}/workflow-api/v1/runs/${interruptedRun}`)).json();
       assert.equal(current.state, 'paused_interrupted');
+      assert.equal(current.reconciliation_required, true);
+      await page.locator('summary').filter({hasText: unknown.attempt_id}).click();
+      await page.locator(`#usage-${unknown.attempt_id}-reason`).fill('未授权新的请求');
+      await page.locator(`#usage-${unknown.attempt_id}-evidence`).fill('原始响应待核对');
+      assert.equal(await page.locator(`#usage-${unknown.attempt_id}-retry`).isChecked(), false);
+      const denial = page.waitForResponse(r => r.url().endsWith(`/runs/${interruptedRun}/ledger/${unknown.attempt_id}/authorize-retry`)
+        && r.request().method() === 'POST');
+      await page.getByRole('button', {name:'授权一次新尝试（保留旧预留）', exact:true}).click();
+      const denied = await denial;
+      assert.equal(denied.status(), 422);
+      assert.equal((await denied.json()).code, 'RETRY_CONFIRMATION_REQUIRED');
+      await page.locator('#toast').filter({hasText:/重复计费.*RETRY_CONFIRMATION_REQUIRED/}).waitFor();
+      assert.ok(await resumeButton.isDisabled());
+      const unchanged = (await (await page.request.get(`${base}/workflow-api/v1/runs/${interruptedRun}/ledger/attempts`)).json()).attempts;
+      assert.equal(unchanged.length, before.length);
+      assert.ok(!unchanged.find(a => a.attempt_id === unknown.attempt_id).retry_authorization_json);
+      await page.reload();
+      await page.getByText('调用结果未知，等待核对', {exact: true}).waitFor();
       assert.equal((await (await page.request.get(`${base}/workflow-api/v1/runs/${interruptedRun}/ledger/attempts`)).json()).attempts.length, before.length);
       await page.locator('summary').filter({hasText: unknown.attempt_id}).click();
       await page.locator(`#usage-${unknown.attempt_id}-text`).fill(result.text);
@@ -225,7 +244,9 @@ const {chromium} = require('playwright-core');
       await page.locator(`#usage-${unknown.attempt_id}-evidence`).fill('隔离供应商离线记录已核对');
       await page.getByRole('button', {name: '保存核实响应与用量', exact: true}).click();
       await page.getByText('补录已核实的调用用量', {exact: true}).waitFor({state: 'hidden'});
-      await page.getByRole('button', {name: '继续已保存的运行', exact: true}).click();
+      const resume = page.waitForResponse(r => r.url().endsWith(`/runs/${interruptedRun}/resume`) && r.request().method() === 'POST');
+      await resumeButton.click();
+      assert.ok((await resume).ok());
       for (let attempt = 0; attempt < 100; attempt++) {
         current = await (await page.request.get(`${base}/workflow-api/v1/runs/${interruptedRun}?detail=true`)).json();
         if (current.state === 'completed') break;
@@ -386,6 +407,9 @@ const {chromium} = require('playwright-core');
     await page.screenshot({path: screenshot, fullPage: true});
     const prior = await (await page.request.get(`${base}/workflow-api/v1/runs/${rid}`)).json();
     const draft = prior.snapshot;
+    draft.acceptance = {evaluation_source: 'human'};
+    // The main workflow only offers locked search cycles, not baseline-only runs.
+    draft.optimization = {...draft.optimization, max_rounds:1, max_candidates:1};
     draft.budget = {mode: 'money', total_limit: '1.5', search_limit: '1.0', acceptance_limit: '0'};
     const created = await page.request.post(`${base}/workflow-api/v1/projects/${pid}/runs`, {data: draft});
     assert.equal(created.status(), 202, await created.text());
@@ -401,6 +425,7 @@ const {chromium} = require('playwright-core');
     assert.equal(locked.status(), 200, await locked.text());
     await page.goto(`${base}/#/proj/${pid}/verify`);
     await page.locator('#acc-run').selectOption(examRun);
+    for(const option of await page.locator('#exam-batch .exam-source').all()) await option.check();
     await page.getByRole('button', {name: '发起独立验证（解封测试集）', exact: true}).click();
     await page.getByRole('button', {name: '增加额度并继续考试', exact: true}).waitFor();
     assert.match(await page.locator(`#exam-${examRun}-acceptance_limit`).locator('..').innerText(), /CNY/);
@@ -409,11 +434,23 @@ const {chromium} = require('playwright-core');
     let examJob;
     for (let attempt = 0; attempt < 100; attempt++) {
       examJob = (await (await page.request.get(`${base}/workflow-api/v1/runs/${examRun}/acceptance-job`)).json()).job;
-      if (examJob?.state === 'completed') break;
+      if (examJob?.state === 'waiting_human') break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    assert.equal(examJob?.state, 'completed', JSON.stringify(examJob));
-    await page.getByText('尚无报告。注意：优化样例上的改善不构成独立证明。', {exact: true}).waitFor({state: 'hidden'});
+    assert.equal(examJob?.state, 'waiting_human', JSON.stringify(examJob));
+    const reviewUrl = `${base}/workflow-api/v1/runs/${examRun}/acceptance-review`;
+    const review = await (await page.request.get(reviewUrl)).json();
+    for (const pair of review.pairs) for (const side of ['A','B']) {
+      const rated = await page.request.post(`${reviewUrl}/${pair.public_id}/${side}`, {data:{
+        context_hash:review.context_hash,output_hash:pair.sides[side].output_hash,usable:true,severe:false,
+        reviewer:'浏览器离线夹具',reason:'测试预算恢复后的人工入口',categories:[],evidence:[]}});
+      assert.ok(rated.ok(), await rated.text());
+    }
+    const final = await page.request.post(`${base}/workflow-api/v1/runs/${examRun}/accept`);
+    assert.ok(final.ok(), await final.text());
+    assert.equal((await final.json()).formal_eligible, false);
+    await page.goto(`${base}/#/proj/${pid}/verify`);
+    assert.equal((await (await page.request.get(`${base}/workflow-api/v1/runs/${examRun}/acceptance-job`)).json()).job.state,'completed');
     await page.screenshot({path: screenshot.replace('.png', '-exam.png'), fullPage: true});
     assert.deepEqual(errors, []);
     process.stdout.write('Main budget Chromium check passed\n');

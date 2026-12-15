@@ -258,7 +258,9 @@ class DB:
             existing = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='projects'").fetchone()
             migrations = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone()
             required = ("main_001_legacy_columns", "main_002_money_reservations", "main_003_call_receipts", "main_004_acceptance_jobs", "main_005_acceptance_state", "main_006_usage_reconciliation", "main_007_response_reconciliation", "main_008_retry_authorization", "main_009_human_acceptance", "main_010_severity_audits", "main_011_severity_gold_arbitration", "main_012_dataset_exposures", "main_013_exam_sequences", "main_014_workflow_decisions", "main_015_learning_transfers")
-            required = (*required, 'main_016_exam_families', 'main_017_exam_family_links', 'main_018_exam_family_floor')
+            required = (*required, 'main_016_exam_families', 'main_017_exam_family_links', 'main_018_exam_family_floor',
+                        'main_019_data_independence', 'main_020_inspector_contracts',
+                        'main_021_transport_outcomes', 'main_022_gepa_metric_receipts', 'main_023_release_requests')
             current = migrations and self._conn.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE version IN (" + ",".join("?" for _ in required) + ")",
                 required).fetchone()[0] == len(required)
@@ -338,6 +340,39 @@ class DB:
                     sql('CREATE TABLE exam_family_links (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL)'),
                 )), ('main_018_exam_family_floor', (
                     add_column('exam_family_links','budget_floor','INTEGER NOT NULL DEFAULT 0'),
+                )), ('main_019_data_independence', (
+                    add_column('dataset_items', 'source_assurance', "TEXT NOT NULL DEFAULT 'legacy'"),
+                    add_column('dataset_items', 'origin_declared', 'INTEGER NOT NULL DEFAULT 0'),
+                    # Derived indices only. Keep every original exposure and historical hash unchanged.
+                    sql("CREATE TABLE dataset_input_keys (input_hash TEXT PRIMARY KEY, "
+                        "normalized_hash TEXT NOT NULL, near_hash TEXT NOT NULL)"),
+                    sql("CREATE INDEX dataset_keys_normalized ON dataset_input_keys(normalized_hash)"),
+                    sql("CREATE INDEX dataset_keys_near ON dataset_input_keys(near_hash)"),
+                    sql("CREATE TABLE dataset_source_keys (source_group_id TEXT PRIMARY KEY, source_hash TEXT NOT NULL)"),
+                    sql("CREATE INDEX dataset_keys_source ON dataset_source_keys(source_hash)"),
+                )), ('main_020_inspector_contracts', (
+                    sql("CREATE TABLE inspector_contracts (id TEXT PRIMARY KEY, "
+                        "project_id TEXT NOT NULL REFERENCES projects(id), "
+                        "version INTEGER NOT NULL, revision TEXT NOT NULL, "
+                        "status TEXT NOT NULL CHECK(status IN ('draft','confirmed')), "
+                        "contract_json TEXT NOT NULL, basis_json TEXT NOT NULL, hash TEXT NOT NULL, "
+                        "created_at TEXT NOT NULL, confirmed_at TEXT, UNIQUE(project_id,version))"),
+                    sql("CREATE UNIQUE INDEX inspector_one_draft ON inspector_contracts(project_id) "
+                        "WHERE status='draft'"),
+                )), ('main_021_transport_outcomes', (
+                    add_column('ledger', 'transport_json', "TEXT NOT NULL DEFAULT '{}'"),
+                    # Existing databases can contain multiple unresolved attempts: keep all of them.
+                    sql("CREATE INDEX IF NOT EXISTS ledger_run_request ON ledger(run_id,request_hash)"),
+                )), ('main_022_gepa_metric_receipts', (
+                    sql("CREATE TABLE IF NOT EXISTS gepa_metric_receipts (run_id TEXT NOT NULL, "
+                        "position INTEGER NOT NULL, identity_hash TEXT NOT NULL, result_json TEXT NOT NULL, "
+                        "result_hash TEXT NOT NULL, PRIMARY KEY(run_id,position))"),
+                )), ('main_023_release_requests', (
+                    # Many separate UI intents can converge to the same release.
+                    # Keep existing release rows and all historical revisions intact.
+                    sql("CREATE TABLE IF NOT EXISTS release_requests (project_id TEXT NOT NULL, "
+                        "key_hash TEXT NOT NULL, request_hash TEXT NOT NULL, release_id TEXT NOT NULL, "
+                        "created_at TEXT NOT NULL, PRIMARY KEY(project_id,key_hash))"),
                 ))])
             from .exam_families import backfill as backfill_exam_families
             backfill_exam_families(self._conn)
